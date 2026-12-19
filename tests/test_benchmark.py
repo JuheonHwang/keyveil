@@ -321,3 +321,174 @@ def test_module_entrypoint(wav, tmp_path):
         cwd=root, capture_output=True, text=True,
     )
     assert r.returncode == 0 and "--truth" in r.stdout
+
+
+# ---- label offset / calibration / speech-only -----------------------------
+def make_cal_audio():
+    rng = np.random.default_rng(1)  # different session -> different samples
+    return rng.normal(0, 0.003, (int(1.5 * RATE), 1)).astype(np.float32)
+
+
+class CalStub:
+    def __init__(self, result=None):
+        self.calls = []
+        self.result = result
+
+    def __call__(self, audio, sr, cal_audio, cal_sr, cal_events):
+        assert audio.dtype == np.float32 and audio.ndim == 2 and cal_audio.ndim == 2
+        self.calls.append((audio.shape, sr, cal_audio.shape, cal_sr, list(cal_events)))
+        return [0.245, 0.545] if self.result is None else self.result
+
+
+@pytest.fixture
+def cal(tmp_path):
+    w = tmp_path / "cal.wav"
+    write_wav(w, make_cal_audio())
+    t = write_truth(tmp_path / "cal.json", events=[0.1, 0.4, 0.9])
+    return w, t
+
+
+def test_offset_default_zero_is_unchanged(wav, tmp_path):
+    truth = write_truth(tmp_path / "c.json")
+    res, _ = bm.run_benchmark(wav, truth, 30, fake_detect)
+    assert res["offset_ms"] == 0.0 and res["calibration"] is None
+    assert res["truth"]["events_s"] == res["truth"]["original_events_s"] == TRUTH
+    assert "calibrated" not in res["detectors"]
+
+
+def test_offset_shifts_truth_and_preserves_originals(wav, tmp_path):
+    truth = write_truth(tmp_path / "c.json", events=TRUTH[::-1])
+    before = truth.read_text()
+    res, _ = bm.run_benchmark(wav, truth, 5, fake_detect, offset_ms=45)
+    assert res["offset_ms"] == 45.0
+    assert res["truth"]["original_events_s"] == TRUTH
+    assert res["truth"]["events_s"] == pytest.approx([t + 0.045 for t in TRUTH])
+    assert truth.read_text() == before  # input file untouched
+    # detections at TRUTH+45ms now match exactly
+    shifted = {k: [t + 0.045 for t in TRUTH] for k in NAMES}
+    res, _ = bm.run_benchmark(wav, truth, 5, lambda a, sr: shifted, offset_ms=45)
+    assert res["detectors"]["baseline"]["metrics"]["f1"] == 1.0
+    res, _ = bm.run_benchmark(wav, truth, 5, lambda a, sr: shifted)
+    assert res["detectors"]["baseline"]["metrics"]["tp"] == 0
+
+
+@pytest.mark.parametrize("offset", [-250, 450])
+def test_offset_out_of_bounds_rejected(wav, tmp_path, offset):
+    truth = write_truth(tmp_path / "c.json")  # 0.20 .. 1.10 in a 1.5 s clip
+    with pytest.raises(ValueError, match="범위를 벗어났습니다"):
+        bm.run_benchmark(wav, truth, 30, fake_detect, offset_ms=offset)
+    out = tmp_path / "o"
+    assert bm.main([str(wav), "--truth", str(truth), "--offset-ms", str(offset), "--out", str(out)],
+                   detect_fn=fake_detect) == 2
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_offset_nonfinite_rejected(wav, tmp_path, bad):
+    with pytest.raises(ValueError):
+        bm.run_benchmark(wav, write_truth(tmp_path / "c.json"), 30, fake_detect, offset_ms=bad)
+
+
+def test_offset_without_labels_rejected(wav):
+    with pytest.raises(ValueError, match="라벨"):
+        bm.run_benchmark(wav, None, 30, fake_detect, offset_ms=45)
+
+
+def test_calibration_adds_fifth_lane_and_offsets_both_label_sets(wav, cal, tmp_path):
+    cw, ct = cal
+    truth = write_truth(tmp_path / "c.json")
+    stub = CalStub()
+    out = tmp_path / "out"
+    rc = bm.main([str(wav), "--truth", str(truth), "--offset-ms", "45", "--calibration-wav", str(cw),
+                  "--calibration-truth", str(ct), "--out", str(out)],
+                 detect_fn=fake_detect, calibrated_fn=stub)
+    assert rc == 0
+    (shape, sr, cal_shape, cal_sr, cal_events), = stub.calls
+    assert sr == cal_sr == RATE and cal_events == pytest.approx([0.145, 0.445, 0.945])
+    res = json.loads((out / "results.json").read_text())
+    assert list(res["detectors"]) == sorted(NAMES) + ["calibrated"]
+    c = res["detectors"]["calibrated"]
+    assert c["metrics"]["tp"] == 2 and c["metrics"]["fp"] == 0 and c["metrics"]["fn"] == 2
+    assert res["offset_ms"] == 45.0
+    assert res["calibration"]["original_events_s"] == [0.1, 0.4, 0.9]
+    assert res["calibration"]["events_s"] == pytest.approx([0.145, 0.445, 0.945])
+    assert res["calibration"]["file"] == "cal.wav"
+    html = (out / "index.html").read_text(encoding="utf-8")
+    assert "calibrated" in html and "라벨 오프셋" in html
+
+
+def test_calibration_unlabeled_input_still_runs(wav, cal):
+    cw, ct = cal
+    res, _ = bm.run_benchmark(wav, None, 30, fake_detect, 45, cw, ct, CalStub())
+    assert res["detectors"]["calibrated"]["metrics"] is None
+    assert res["detectors"]["calibrated"]["events_s"] == [0.245, 0.545]
+
+
+def test_calibration_requires_pair(wav, cal):
+    cw, ct = cal
+    for kw in ({"calibration_wav": cw}, {"calibration_truth": ct}):
+        with pytest.raises(ValueError, match="함께"):
+            bm.run_benchmark(wav, None, 30, fake_detect, calibrated_fn=CalStub(), **kw)
+
+
+def test_calibration_rejects_same_or_identical_audio(wav, tmp_path):
+    ct = write_truth(tmp_path / "cal.json")
+    copy = tmp_path / "copy.wav"
+    shutil.copyfile(wav, copy)
+    for other in (wav, copy):
+        stub = CalStub()
+        with pytest.raises(ValueError, match="다른 세션"):
+            bm.run_benchmark(wav, None, 30, fake_detect, 0, other, ct, stub)
+        assert stub.calls == []
+
+
+def test_calibration_bad_labels_and_output_rejected(wav, cal, tmp_path):
+    cw, ct = cal
+    bad_truth = write_truth(tmp_path / "bad.json", events=[1.0, 1.49])  # +45ms leaves the clip
+    with pytest.raises(ValueError, match="calibration"):
+        bm.run_benchmark(wav, None, 30, fake_detect, 45, cw, bad_truth, CalStub())
+    for result in ([0.5, 0.4], [9.0], [float("nan")], 5):
+        with pytest.raises(ValueError):
+            bm.run_benchmark(wav, None, 30, fake_detect, 0, cw, ct, CalStub(result))
+
+
+def test_calibrated_detector_imported_lazily(wav, cal, tmp_path, monkeypatch):
+    cw, ct = cal
+    code = ("import sys; import keyveil.benchmark; "
+            "assert 'keyveil.calibrated' not in sys.modules")
+    root = Path(bm.__file__).resolve().parents[1]
+    r = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    # absent calibration args never import it, even if the module is broken
+    monkeypatch.setitem(sys.modules, "keyveil.calibrated", None)
+    assert bm.main([str(wav), "--out", str(tmp_path / "a")], detect_fn=fake_detect) == 0
+    assert bm.main([str(wav), "--calibration-wav", str(cw), "--calibration-truth", str(ct),
+                    "--out", str(tmp_path / "b")], detect_fn=fake_detect) == 2
+    assert not (tmp_path / "b").exists()
+    stub_module = types.ModuleType("keyveil.calibrated")
+    stub_module.detect_calibrated = CalStub()
+    monkeypatch.setitem(sys.modules, "keyveil.calibrated", stub_module)
+    assert bm.main([str(wav), "--calibration-wav", str(cw), "--calibration-truth", str(ct),
+                    "--out", str(tmp_path / "c")], detect_fn=fake_detect) == 0
+    assert len(stub_module.detect_calibrated.calls) == 1
+
+
+def test_speech_only_reports_fp_count_and_rate(wav, tmp_path):
+    truth = write_truth(tmp_path / "speech.json", events=[])
+    res, _ = bm.run_benchmark(wav, truth, 30, fake_detect)
+    assert res["truth"]["speech_only"] is True
+    m = res["detectors"]["flux"]["metrics"]
+    assert m["fp"] == 5 and m["fp_per_min"] == pytest.approx(5 * 60 / 1.5)
+    assert bm.run_benchmark(wav, write_truth(tmp_path / "k.json"), 30, fake_detect)[0]["truth"]["speech_only"] is False
+    out = tmp_path / "out"
+    assert bm.main([str(wav), "--truth", str(truth), "--out", str(out)], detect_fn=fake_detect) == 0
+    html = (out / "index.html").read_text(encoding="utf-8")
+    assert "FP 비율" in html and "SPEECH" in html
+
+
+def test_cli_help_lists_new_options():
+    root = Path(bm.__file__).resolve().parents[1]
+    r = subprocess.run([sys.executable, "-m", "keyveil.benchmark", "--help"],
+                       cwd=root, capture_output=True, text=True)
+    for flag in ("--offset-ms", "--calibration-wav", "--calibration-truth"):
+        assert flag in r.stdout

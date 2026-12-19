@@ -3,7 +3,8 @@
 Only *timing* of acoustic transients is evaluated. No key identity or text is
 read, produced or stored.  Usage::
 
-    python -m keyveil.benchmark input.wav [--truth capture.json] --out NEW_DIR
+    python -m keyveil.benchmark input.wav [--truth capture.json] [--offset-ms 45] \\
+        [--calibration-wav cal.wav --calibration-truth cal.json] --out NEW_DIR
 
 Writes ``index.html`` (standalone, offline Korean report with embedded audio)
 and ``results.json`` into a directory that must not exist yet.
@@ -21,6 +22,7 @@ from scipy.io import wavfile
 from scipy.optimize import linear_sum_assignment
 
 DETECTORS = ("adaptive", "baseline", "flux", "neural")
+CALIBRATED = "calibrated"  # optional 5th detector, needs a separate calibration session
 DEFAULT_TOLERANCE_MS = 30.0
 DURATION_SLACK_S = 0.05
 RESULTS_VERSION = 1
@@ -100,6 +102,43 @@ def load_truth(path, audio_duration_s):
     return sorted(events), duration
 
 
+def validate_offset_ms(offset_ms):
+    if isinstance(offset_ms, bool) or not isinstance(offset_ms, (int, float)) or not math.isfinite(offset_ms):
+        raise ValueError("offset_ms 는 유한한 숫자여야 합니다")
+    return float(offset_ms)
+
+
+def apply_offset(events, offset_ms, duration_s, name):
+    """Return a new list with every keydown time shifted by +offset_ms.
+
+    The input list is never modified. Shifted times must stay in
+    [0, duration_s]; otherwise the whole run is rejected.
+    """
+    shift = validate_offset_ms(offset_ms) / 1000.0
+    out = []
+    for t in events:
+        shifted = t + shift
+        if not (0.0 <= shifted <= duration_s):
+            raise ValueError(
+                f"{name}: 시간 {t}s 에 오프셋 {offset_ms:+g} ms 를 적용한 {shifted:.6f}s 가 "
+                f"[0, {duration_s:.6f}]s 범위를 벗어났습니다"
+            )
+        out.append(shifted)
+    return out
+
+
+def validate_calibrated(raw, duration_s, sample_rate):
+    """Check the detect_calibrated contract; return a sorted list[float]."""
+    try:
+        values = list(raw)
+    except TypeError as exc:
+        raise ValueError("detect_calibrated 는 시간 목록을 반환해야 합니다") from exc
+    times = _clean_times(values, f"detector {CALIBRATED}", duration_s, 1.0 / sample_rate)
+    if any(b < a for a, b in zip(times, times[1:])):
+        raise ValueError(f"detector {CALIBRATED}: 시간이 정렬되어 있지 않습니다")
+    return times
+
+
 def validate_detections(raw, duration_s, sample_rate):
     """Check the detect_all contract; return {name: list[float]}."""
     if not isinstance(raw, dict):
@@ -162,6 +201,10 @@ def match_events(truth, pred, tolerance_s):
     return matches, [float(x) for x in fp], [float(x) for x in fn]
 
 
+def fp_rate_per_min(n_fp, duration_s):
+    return float(n_fp) * 60.0 / duration_s
+
+
 def _ratio(num, den):
     return None if den == 0 else num / den
 
@@ -192,6 +235,18 @@ def default_detect_all(audio, sample_rate):
     return detect_all(audio, sample_rate)
 
 
+def default_detect_calibrated(audio, sample_rate, calibration_audio, calibration_rate, calibration_events_s):
+    from keyveil.calibrated import detect_calibrated  # lazy: provided by another worker
+
+    return detect_calibrated(
+        audio, sample_rate, calibration_audio, calibration_rate, calibration_events_s
+    )
+
+
+def same_audio(a, rate_a, b, rate_b):
+    return rate_a == rate_b and a.shape == b.shape and bool(np.array_equal(a, b))
+
+
 def encode_mono_pcm16(audio):
     mono = audio.astype(np.float64).mean(axis=1)
     pcm = np.round(np.clip(mono, -1.0, 1.0) * 32767.0).astype("<i2")
@@ -211,20 +266,64 @@ def pcm16_wav_bytes(pcm, sample_rate):
     return header + data
 
 
-def run_benchmark(wav_path, truth_path=None, tolerance_ms=DEFAULT_TOLERANCE_MS, detect_fn=None):
-    """Return (results dict, mono PCM16 samples)."""
+def _load_labels(truth_path, duration, offset_ms, name):
+    """-> (shifted sorted events, original sorted events, truth duration)."""
+    original, truth_duration = load_truth(truth_path, duration)
+    return apply_offset(original, offset_ms, duration, name), original, truth_duration
+
+
+def run_benchmark(
+    wav_path,
+    truth_path=None,
+    tolerance_ms=DEFAULT_TOLERANCE_MS,
+    detect_fn=None,
+    offset_ms=0.0,
+    calibration_wav=None,
+    calibration_truth=None,
+    calibrated_fn=None,
+):
+    """Return (results dict, mono PCM16 samples).
+
+    ``offset_ms`` is added to every labelled keydown time (input truth and
+    calibration truth alike); the unshifted originals are kept in the results.
+    ``calibration_wav``/``calibration_truth`` (a separate session, both or
+    neither) enable the optional ``calibrated`` detector.
+    """
     if not (isinstance(tolerance_ms, (int, float)) and math.isfinite(tolerance_ms) and tolerance_ms > 0):
         raise ValueError("tolerance_ms 는 0 보다 큰 유한한 값이어야 합니다")
+    offset_ms = validate_offset_ms(offset_ms)
+    if (calibration_wav is None) != (calibration_truth is None):
+        raise ValueError("--calibration-wav 와 --calibration-truth 는 함께 지정해야 합니다")
+    calibrating = calibration_wav is not None
+    if offset_ms != 0 and truth_path is None and not calibrating:
+        raise ValueError("--offset-ms 는 라벨(--truth 또는 --calibration-truth)이 있을 때만 사용할 수 있습니다")
     audio, rate = read_wav(wav_path)
     duration = audio.shape[0] / rate
-    truth, truth_duration = (None, None)
+    truth = original_truth = truth_duration = None
     if truth_path is not None:
-        truth, truth_duration = load_truth(truth_path, duration)
+        truth, original_truth, truth_duration = _load_labels(truth_path, duration, offset_ms, "events_s")
+
+    cal = None
+    if calibrating:
+        cal_audio, cal_rate = read_wav(calibration_wav)
+        if same_audio(audio, rate, cal_audio, cal_rate) or _same_file(wav_path, calibration_wav):
+            raise ValueError("보정(calibration) 오디오는 평가 입력과 다른 세션이어야 합니다 (동일/복사본 거부)")
+        cal_duration = cal_audio.shape[0] / cal_rate
+        cal_events, cal_original, _ = _load_labels(
+            calibration_truth, cal_duration, offset_ms, "calibration events_s"
+        )
+        cal = (cal_audio, cal_rate, cal_duration, cal_events, cal_original)
+
     detections = validate_detections((detect_fn or default_detect_all)(audio, rate), duration, rate)
+    if cal is not None:
+        raw = (calibrated_fn or default_detect_calibrated)(audio, rate, cal[0], cal[1], list(cal[3]))
+        detections[CALIBRATED] = validate_calibrated(raw, duration, rate)
 
     tol = tolerance_ms / 1000.0
     detectors = {}
-    for name in sorted(detections):
+    for name in sorted(n for n in detections if n != CALIBRATED) + (
+        [CALIBRATED] if CALIBRATED in detections else []
+    ):
         events = detections[name]
         entry = {"n_events": len(events), "events_s": events}
         if truth is None:
@@ -232,6 +331,7 @@ def run_benchmark(wav_path, truth_path=None, tolerance_ms=DEFAULT_TOLERANCE_MS, 
         else:
             matches, fp, fn = match_events(truth, events, tol)
             entry["metrics"] = score(matches, fp, fn)
+            entry["metrics"]["fp_per_min"] = fp_rate_per_min(len(fp), duration)
             entry["matches"] = [
                 {"truth_s": t, "pred_s": p, "error_s": e} for t, p, e in matches
             ]
@@ -248,12 +348,37 @@ def run_benchmark(wav_path, truth_path=None, tolerance_ms=DEFAULT_TOLERANCE_MS, 
             "duration_s": duration,
         },
         "tolerance_ms": float(tolerance_ms),
+        "offset_ms": offset_ms,
         "truth": None
         if truth is None
-        else {"duration_s": truth_duration, "n_events": len(truth), "events_s": truth},
+        else {
+            "duration_s": truth_duration,
+            "n_events": len(truth),
+            "events_s": truth,
+            "original_events_s": original_truth,
+            "speech_only": len(truth) == 0,
+        },
+        "calibration": None
+        if cal is None
+        else {
+            "file": Path(calibration_wav).name,
+            "sample_rate": cal[1],
+            "channels": int(cal[0].shape[1]),
+            "duration_s": cal[2],
+            "n_events": len(cal[3]),
+            "events_s": cal[3],
+            "original_events_s": cal[4],
+        },
         "detectors": detectors,
     }
     return results, encode_mono_pcm16(audio)
+
+
+def _same_file(a, b):
+    try:
+        return Path(a).samefile(b)
+    except OSError:
+        return False
 
 
 # --------------------------------------------------------------------------
@@ -299,15 +424,25 @@ def build_parser():
     p.add_argument("--out", required=True, help="새로 만들 출력 디렉터리 (이미 있으면 실패)")
     p.add_argument("--tolerance-ms", type=float, default=DEFAULT_TOLERANCE_MS,
                    help="매칭 허용 오차 ±ms (기본 30)")
+    p.add_argument("--offset-ms", type=float, default=0.0,
+                   help="정답/보정 라벨의 keydown 시각에 더할 ms (기본 0, 원본 라벨은 보존)")
+    p.add_argument("--calibration-wav", help="보정용 별도 세션 WAV (--calibration-truth 와 함께)")
+    p.add_argument("--calibration-truth", help="보정 세션의 정답 capture.json")
     return p
 
 
-def main(argv=None, detect_fn=None):
+def main(argv=None, detect_fn=None, calibrated_fn=None):
     args = build_parser().parse_args(argv)
     try:
         if Path(args.out).exists():
             raise FileExistsError(f"출력 디렉터리가 이미 존재합니다 (덮어쓰기 금지): {args.out}")
-        results, pcm = run_benchmark(args.input, args.truth, args.tolerance_ms, detect_fn)
+        results, pcm = run_benchmark(
+            args.input, args.truth, args.tolerance_ms, detect_fn,
+            offset_ms=args.offset_ms,
+            calibration_wav=args.calibration_wav,
+            calibration_truth=args.calibration_truth,
+            calibrated_fn=calibrated_fn,
+        )
         out = write_report(args.out, results, pcm)
     except (ValueError, OSError, ImportError) as exc:
         print(f"오류: {exc}", file=sys.stderr)
@@ -405,9 +540,11 @@ audio{width:100%;margin-top:14px}
 const D=JSON.parse(document.getElementById("data").textContent);
 const N=__N_SAMPLES__, SR=D.input.sample_rate, DUR=N/SR;
 const LABELED=!!D.truth;
-const NAMES={baseline:"기준선 (baseline)",flux:"스펙트럼 플럭스 (flux)",adaptive:"적응형 (adaptive)",neural:"신경망 (neural)"};
-const ORDER=["baseline","flux","adaptive","neural"].filter(k=>D.detectors[k]);
-const COLORS={baseline:"#6ea8ff",flux:"#c792ea",adaptive:"#4dd0e1",neural:"#ff9f6e"};
+const SPEECH=LABELED&&D.truth.n_events===0; // speech-only: no keyboard events, only FP count/rate are meaningful
+const OFFSET=D.offset_ms||0;
+const NAMES={baseline:"기준선 (baseline)",flux:"스펙트럼 플럭스 (flux)",adaptive:"적응형 (adaptive)",neural:"신경망 (neural)",calibrated:"보정형 (calibrated)"};
+const ORDER=["baseline","flux","adaptive","neural","calibrated"].filter(k=>D.detectors[k]);
+const COLORS={baseline:"#6ea8ff",flux:"#c792ea",adaptive:"#4dd0e1",neural:"#ff9f6e",calibrated:"#f2d36b"};
 const $=id=>document.getElementById(id);
 const C=getComputedStyle(document.documentElement);
 const col=n=>C.getPropertyValue(n).trim();
@@ -464,17 +601,20 @@ const pct=v=>v==null?'<span class="na">—</span>':(v*100).toFixed(1)+"%";
 const mmss=t=>{const m=Math.floor(t/60);return m+":"+(t-m*60).toFixed(3).padStart(6,"0");};
 $("chips").innerHTML=[
  ["파일",D.input.file],["길이",DUR.toFixed(3)+" s"],["샘플레이트",SR+" Hz"],["원본 채널",D.input.channels+"ch (재생은 모노 PCM16)"],
- ["매칭 허용오차","±"+D.tolerance_ms+" ms"],["정답",LABELED?D.truth.n_events+"개 이벤트":"없음"]
-].map(([a,b])=>`<span class="chip">${a} <b></b></span>`.replace("<b></b>","<b>"+String(b).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]))+"</b>")).join("");
-if(!LABELED)$("notice").innerHTML='<div class="notice">정답(truth)이 제공되지 않아 정밀도·재현율·F1·오차는 계산하지 않았습니다. 검출 개수만 표시합니다.</div>';
+ ["매칭 허용오차","±"+D.tolerance_ms+" ms"],["정답",LABELED?D.truth.n_events+"개 이벤트":"없음"],
+ ["라벨 오프셋",(OFFSET>=0?"+":"")+OFFSET+" ms"+(LABELED||D.calibration?" (원본 라벨은 results.json 에 보존)":"")]
+].concat(D.calibration?[["보정 세션",D.calibration.file+" · "+D.calibration.n_events+"개 이벤트"]]:[]).map(([a,b])=>`<span class="chip">${a} <b></b></span>`.replace("<b></b>","<b>"+String(b).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]))+"</b>")).join("");
+if(SPEECH)$("notice").innerHTML='<div class="notice">정답 키 입력이 없는 음성(speech) 구간입니다. 오검출(FP) 개수와 분당 비율만 표시합니다.</div>';
+else if(!LABELED)$("notice").innerHTML='<div class="notice">정답(truth)이 제공되지 않아 정밀도·재현율·F1·오차는 계산하지 않았습니다. 검출 개수만 표시합니다.</div>';
 (function(){
   const best={};
-  if(LABELED)for(const m of ["precision","recall","f1"]){let b=-1;for(const k of ORDER){const v=D.detectors[k].metrics[m];if(v!=null&&v>b)b=v;}best[m]=b;}
-  let h="<tr><th>검출기</th><th>검출 수</th>"+(LABELED?"<th>TP</th><th>FP</th><th>FN</th><th>정밀도</th><th>재현율</th><th>F1</th><th>중앙 절대 오차</th>":"")+"</tr>";
+  if(LABELED&&!SPEECH)for(const m of ["precision","recall","f1"]){let b=-1;for(const k of ORDER){const v=D.detectors[k].metrics[m];if(v!=null&&v>b)b=v;}best[m]=b;}
+  let h="<tr><th>검출기</th><th>검출 수</th>"+(SPEECH?"<th>FP</th><th>FP 비율 (/분)</th>":LABELED?"<th>TP</th><th>FP</th><th>FN</th><th>정밀도</th><th>재현율</th><th>F1</th><th>중앙 절대 오차</th>":"")+"</tr>";
   for(const k of ORDER){
     const d=D.detectors[k],m=d.metrics;
     h+=`<tr><td><span class="dot" style="background:${COLORS[k]}"></span>${NAMES[k]||k}</td><td>${d.n_events}</td>`;
-    if(LABELED){
+    if(SPEECH)h+=`<td>${m.fp}</td><td>${m.fp_per_min.toFixed(2)}</td>`;
+    else if(LABELED){
       const cell=(name)=>{const v=m[name];const cls=v!=null&&v===best[name]&&v>0?' class="best"':"";
         return `<td${cls}>${pct(v)}${v!=null?`<span class="bar" style="width:${Math.round(v*50)}px"></span>`:""}</td>`;};
       h+=`<td>${m.tp}</td><td>${m.fp}</td><td>${m.fn}</td>${cell("precision")}${cell("recall")}${cell("f1")}<td>${m.median_abs_error_ms==null?'<span class="na">—</span>':m.median_abs_error_ms.toFixed(2)+" ms"}</td>`;

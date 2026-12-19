@@ -23,6 +23,17 @@ python -m keyveil.benchmark local-data/demo/capture.wav --truth local-data/demo/
 
 Open `local-data/report/index.html` locally. Choose new directories for each run. Omit `--truth` for unlabelled WAV recordings. Counts alone cannot establish accuracy. The HTML contains audio and should stay private.
 
+Browser keydown labels usually lag the acoustic onset. `--offset-ms N` (default `0`) adds N ms to every labelled keydown time, for the input truth and the calibration truth alike. The files you pass are never modified; `results.json` keeps both the shifted `events_s` and `original_events_s`, plus `offset_ms`, and the HTML shows the offset. Shifted times that leave the recording are rejected. Recordings labelled with zero key events (speech only) show just the false-positive count and rate per minute.
+
+An optional fifth detector, `calibrated`, learns from a separate labelled session. Pass both files; the session must differ from the input, and the same or an identical copy of the audio is rejected:
+
+```sh
+python -m keyveil.benchmark local-data/demo/capture.wav --truth local-data/demo/capture.json --offset-ms 45 \
+  --calibration-wav local-data/cal/capture.wav --calibration-truth local-data/cal/capture.json --out local-data/report2
+```
+
+It calls `keyveil.calibrated.detect_calibrated(audio, sr, calibration_audio, calibration_sr, calibration_events_s)`, which returns sorted seconds. Audio is normalized float32 `(frames, channels)` and the offset-shifted events are passed already aligned. The module is imported only when calibration is requested; the four default detectors are unchanged.
+
 To collect a labelled session, run `python -m http.server 8765 --bind 127.0.0.1 --directory recorder` and open [the recorder](http://127.0.0.1:8765/). Use non-sensitive input. Browser keydown times approximate acoustic onsets and may include device latency. Keep the exported WAV and JSON together under `local-data/` and substitute their paths above.
 
 For a microphone on another computer, follow the [private recording server guide](docs/serve.md). The server page announces automatic saving before capture. Microphone recordings and timing labels are uploaded to your configured host when recording ends. The static recorder keeps its original download-only behavior.
