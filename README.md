@@ -6,6 +6,8 @@ This is not a security or privacy guarantee. Event timing remains audible, and s
 
 ## Install
 
+Use Python 3.10 or later in a virtual environment. From a checkout of this repository, run
+
 ```sh
 python -m pip install .
 ```
@@ -28,7 +30,7 @@ python -m keyveil input.m4a output.wav
 
 ## Synthetic example
 
-The generator requires NumPy but does not import KeyVeil's DSP; it can run independently of the package. Choose a new or empty output directory:
+The generator requires NumPy and SciPy and can run independently of the package. Choose a new or empty output directory:
 
 ```sh
 python demo.py /tmp/keyveil-demo
@@ -45,6 +47,12 @@ The demo reports RMS waveform change in known synthetic click windows and in the
 ## Research context
 
 [Anand and Saxena](https://fc16.ifca.ai/preproceedings/21_Anand.pdf) studied active masking with sounds including fake keystrokes. [Earlier work on keyboard transient suppression](https://ieeexplore.ieee.org/document/7177995/) used a separate reference microphone. KeyVeil compares adding taps with attenuating and replacing transients in a finished mix. See the [experiment plan](https://github.com/JuheonHwang/keyveil/issues/1).
+
+## Practical limits
+
+WAV output uses 32-bit floating-point samples. Allow space for two temporary copies of the decoded audio plus the export. Processing in blocks can affect detection near boundaries. MP4 exports omit subtitles, chapters and other audio tracks. Review a short excerpt first, especially if the microphone and game audio are on separate tracks.
+
+To run the integration tests, install with `python -m pip install '.[test]'` and run `python -m pytest -q`.
 
 ## License
 
