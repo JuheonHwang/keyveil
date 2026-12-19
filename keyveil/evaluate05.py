@@ -12,7 +12,8 @@ from keyveil.benchmark import _ratio, read_wav
 from keyveil.impact import _outside_delta_dbfs
 from keyveil.session import EPSILON_S, _bounded_match, _load_session_truth
 
-MODELS = {"original": "press_release", "contextual": "contextual", "dense": "dense"}
+DEFAULT_MODELS = ("original", "contextual", "dense")
+MODELS = {"original": "press_release", "contextual": "contextual", "dense": "dense", "fusion": "fusion"}
 MICRO_SCENARIOS = "ABCD"
 TIMING_COUNTS = ("tp", "fp", "fn", "down_hits", "up_hits")
 SUMMARY_KEYS = (*TIMING_COUNTS, "precision", "recall", "f1", "highband_db", "changed_pct")
@@ -87,11 +88,11 @@ def _run_model(name, session_dirs, directory):
     return {"scenarios": scenarios, "A-D": _micro(scenarios)}
 
 
-def evaluate(session_dirs, out_dir, models=tuple(MODELS)):
+def evaluate(session_dirs, out_dir, models=DEFAULT_MODELS):
     """Write a listen-compatible directory per model and aggregate metrics.json."""
     models = tuple(models)
     if not models or len(set(models)) != len(models) or any(name not in MODELS for name in models):
-        raise ValueError("select one or more distinct models from original, contextual, dense")
+        raise ValueError(f"select one or more distinct models from {', '.join(MODELS)}")
     session_dirs = tuple(Path(path) for path in session_dirs)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=False)
@@ -110,7 +111,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("session_dirs", nargs="+", type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--models", nargs="+", choices=tuple(MODELS), default=tuple(MODELS))
+    parser.add_argument("--models", nargs="+", choices=tuple(MODELS), default=DEFAULT_MODELS)
     args = parser.parse_args(argv)
     try:
         evaluate(args.session_dirs, args.out, args.models)
