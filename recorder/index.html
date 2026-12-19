@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="recorder.mjs"></script>
+  <title>KeyVeil · 타이밍 녹음</title>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="brand">KeyVeil <span>0.1</span></p>
+      <h1>타이밍 녹음</h1>
+      <p>마이크 소리와 아래 입력 패드에서 키를 누른 시점을 함께 기록합니다. 키 이름과 입력 문자열은 수집하지 않습니다.</p>
+    </header>
+
+    <section class="panel" aria-label="녹음 제어">
+      <div class="readout">
+        <p id="status" role="status">녹음 대기</p>
+        <p id="counter" aria-label="기록된 입력 횟수">0회</p>
+      </div>
+      <div id="pad" tabindex="-1" role="group" aria-label="타이밍 입력 패드" aria-describedby="hint">
+        <strong>타이밍 입력 패드</strong>
+        <span id="hint">녹음을 시작한 뒤 여기서 키를 눌러 주세요.</span>
+      </div>
+      <div class="actions">
+        <button id="start" type="button">녹음 시작</button>
+        <button id="stop" type="button" disabled>녹음 종료</button>
+        <button id="discard" type="button" disabled>폐기</button>
+      </div>
+      <div id="downloads" class="actions downloads" hidden>
+        <a id="wav" download="capture.wav">WAV 다운로드</a>
+        <a id="json" download="capture.json">JSON 다운로드</a>
+      </div>
+    </section>
+
+    <p class="note">입력 패드나 창에서 포커스가 벗어나거나 30초가 지나면 녹음이 끝납니다. 마이크에는 주변 소리도 담깁니다. 결과는 다운로드 전까지 이 페이지의 메모리에만 남습니다.</p>
+  </main>
+</body>
+</html>
