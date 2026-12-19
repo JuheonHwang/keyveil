@@ -12,6 +12,19 @@ Use Python 3.10 or later in a virtual environment. From a checkout of this repos
 python -m pip install .
 ```
 
+## Evaluate transient detectors (Phase 0.5)
+
+Use one session per scenario with the same files as Phase 0.3. Each detector trains on the five other sessions. All renders use the 97% peak blend. Keep the output private.
+
+```sh
+python -m keyveil.evaluate05 local-data/A local-data/B local-data/C local-data/D local-data/E local-data/F --out local-data/eval1 --models original contextual dense fusion
+python -m keyveil.listen local-data/eval1/contextual
+```
+
+The original detector is the Phase 0.3 model. Contextual adds local spectral and activity features. Dense uses more candidates and augmented training audio. Fusion tests agreement between the detectors during typing runs.
+
+In `metrics.json`, compare pooled press and release matches within ±20 ms for A–D, then check E and F separately for false alarms. The candidate ceiling counts possible matches before rejection and can include coincidental peaks. A false alarm within 20 ms of a matched prediction is a possible duplicate. Outside-window RMS measures changes more than 25 ms from any label. It cannot isolate speech quality.
+
 ## Compare attenuation strengths (Phase 0.4)
 
 Use the same six session directories as in Phase 0.3. Keep the output private because the listening page embeds the original recordings.
