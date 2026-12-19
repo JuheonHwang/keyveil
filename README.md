@@ -12,6 +12,17 @@ Use Python 3.10 or later in a virtual environment. From a checkout of this repos
 python -m pip install .
 ```
 
+## Compare attenuation strengths (Phase 0.4)
+
+Use the same six session directories as in Phase 0.3. Keep the output private because the listening page embeds the original recordings.
+
+```sh
+python -m keyveil.sweep local-data/A local-data/B local-data/C local-data/D local-data/E local-data/F --out local-data/sweep1
+python -m keyveil.blind local-data/sweep1
+```
+
+Open `local-data/sweep1/index.html` and compare speech and tap quality before revealing the settings. The five peak low-pass blends (0%, 50%, 80%, 97%, 100%) share the same predicted events and synthetic taps. Even 0% adds taps. High-band energy changes are measured before adding taps. Spectral similarity and audio differences outside labeled windows cannot establish how much typed information remains.
+
 ## Compare press and release replacement (Phase 0.3)
 
 Use one recorder directory per scenario with `capture.wav`, `capture.json` and `analysis.json` in each. From the checkout, run
