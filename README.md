@@ -20,11 +20,10 @@ python -m keyveil input.wav additive.wav --mode add --seed 0
 
 `replace` is the default. WAV to WAV and MP4 to MP4 are supported; processing uses the first audio track, which must be mono or stereo. MP4 output copies the video stream and contains one processed audio track. Existing output files are not overwritten. Keep the original for comparison.
 
-For an M4A input, first convert it to WAV with FFmpeg, then process the WAV:
+For an iPhone Voice Memo, export M4A and process it directly:
 
 ```sh
-ffmpeg -i input.m4a -map 0:a:0 -ac 2 input.wav
-python -m keyveil input.wav output.wav
+python -m keyveil input.m4a output.wav
 ```
 
 ## Synthetic example
@@ -42,3 +41,11 @@ python demo.py /tmp/keyveil-comparison --compare
 ```
 
 The demo reports RMS waveform change in known synthetic click windows and in the remaining background. These are signal measurements, not a privacy score; they do not assess detection accuracy or protection against inference.
+
+## Research context
+
+[Anand and Saxena](https://fc16.ifca.ai/preproceedings/21_Anand.pdf) studied active masking with sounds including fake keystrokes. [Earlier work on keyboard transient suppression](https://ieeexplore.ieee.org/document/7177995/) used a separate reference microphone. KeyVeil compares adding taps with attenuating and replacing transients in a finished mix. See the [experiment plan](https://github.com/JuheonHwang/keyveil/issues/1).
+
+## License
+
+[Apache-2.0](LICENSE)
