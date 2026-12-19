@@ -1,8 +1,9 @@
 import { encodeCapture, eventFrame } from './format.mjs';
 
 const limitSeconds = 30;
+const timingLimitMessage = '30초 제한으로 시점 기록 종료 · 휴대폰 녹음을 종료하세요.';
 const elements = Object.fromEntries(
-  ['start', 'stop', 'discard', 'pad', 'status', 'counter', 'downloads', 'wav', 'json']
+  ['start', 'timing', 'stop', 'discard', 'pad', 'status', 'counter', 'downloads', 'wav', 'json']
     .map(id => [id, document.getElementById(id)]),
 );
 let session;
@@ -12,6 +13,7 @@ function display(message, count = 0) {
   elements.status.textContent = message;
   elements.counter.textContent = `${count}회`;
   elements.start.disabled = Boolean(session || urls.length);
+  elements.timing.disabled = elements.start.disabled;
   elements.stop.disabled = !session || session.stopping;
   elements.discard.disabled = !session && !urls.length;
   elements.downloads.hidden = !urls.length;
@@ -28,29 +30,51 @@ function release(active) {
     active.node.port.onmessage = null;
     active.node.port.close();
   }
-  active.context.close().catch(() => {});
+  active.context?.close().catch(() => {});
+}
+
+function offerDownloads(truth, message, wav) {
+  elements.wav.hidden = !wav;
+  if (wav) {
+    elements.wav.href = URL.createObjectURL(new Blob([wav], { type: 'audio/wav' }));
+    urls.push(elements.wav.href);
+  }
+  elements.json.download = wav ? 'capture.json' : 'timing.json';
+  elements.json.textContent = `${elements.json.download} 다운로드`;
+  elements.json.href = URL.createObjectURL(new Blob([JSON.stringify(truth, null, 2) + '\n'], { type: 'application/json' }));
+  urls.push(elements.json.href);
+  display(message, truth.events_s.length);
 }
 
 function finish(active, message) {
   if (session !== active) return;
   release(active);
+  if (active.startedAt !== undefined) {
+    const duration = Math.min(limitSeconds, (performance.now() - active.startedAt) / 1000);
+    offerDownloads({
+      version: 1,
+      duration_s: duration,
+      events_s: active.events.filter(time => time <= duration),
+      source: 'external',
+    }, message ?? '시점 기록 완료 · 휴대폰 녹음을 종료하세요.');
+    return;
+  }
   const capture = encodeCapture(active.chunks, active.events, active.context.sampleRate, active.stopFrame);
   if (!capture) {
     display(message ?? '저장할 오디오가 없습니다.');
     return;
   }
-  urls = [
-    URL.createObjectURL(new Blob([capture.wav], { type: 'audio/wav' })),
-    URL.createObjectURL(new Blob([JSON.stringify(capture.truth, null, 2) + '\n'], { type: 'application/json' })),
-  ];
-  [elements.wav.href, elements.json.href] = urls;
-  display(message ?? '녹음 완료', capture.truth.events_s.length);
+  offerDownloads(capture.truth, message ?? '녹음 완료', capture.wav);
 }
 
 function stop(message) {
   const active = session;
   if (!active || active.stopping) return;
   active.stopping = true;
+  if (active.startedAt !== undefined) {
+    finish(active, message);
+    return;
+  }
   active.stopFrame = Math.round(active.context.currentTime * active.context.sampleRate);
   clearTimeout(active.timeout);
   if (!active.node) {
@@ -58,10 +82,10 @@ function stop(message) {
     return;
   }
   active.stream.getTracks().forEach(track => track.stop());
+  active.stopMessage = message;
   active.node.port.postMessage('stop');
   display('녹음 정리 중', active.events.length);
-  active.flushTimeout = setTimeout(() => finish(active, '녹음이 중단되었습니다. 수집된 구간만 저장할 수 있습니다.'), 500);
-  active.stopMessage = message;
+  active.flushTimeout = setTimeout(() => finish(active, active.stopMessage ?? '녹음이 중단되었습니다. 수집된 구간만 저장할 수 있습니다.'), 500);
 }
 
 function discard() {
@@ -70,17 +94,49 @@ function discard() {
   urls = [];
   elements.wav.removeAttribute('href');
   elements.json.removeAttribute('href');
-  display('녹음이 폐기되었습니다.');
+  display('기록이 폐기되었습니다.');
 }
+
+function micError(error) {
+  switch (error.name) {
+    case 'NotFoundError':
+    case 'DevicesNotFoundError':
+    case 'OverconstrainedError':
+      return '사용할 수 있는 마이크 입력 장치가 없습니다. 마이크를 연결하거나 시점만 기록을 사용하세요.';
+    case 'NotAllowedError':
+    case 'SecurityError':
+    case 'PermissionDeniedError':
+      return '마이크 권한이 거부되었습니다. 브라우저 사이트 설정과 운영체제의 마이크 권한을 확인하세요.';
+    case 'NotReadableError':
+    case 'TrackStartError':
+    case 'AbortError':
+      return '마이크를 열 수 없습니다. 마이크를 사용하는 다른 앱이나 탭을 닫고 운영체제의 입력 장치 설정을 확인하세요.';
+    default:
+      return '마이크 연결에 실패했습니다. 운영체제에서 입력 장치를 확인하고 다시 시도하세요.';
+  }
+}
+
+elements.timing.addEventListener('click', () => {
+  if (session || urls.length) return;
+  elements.pad.focus();
+  session = { startedAt: performance.now(), events: [] };
+  session.timeout = setTimeout(() => stop(timingLimitMessage), limitSeconds * 1000);
+  display('시점 기록 중');
+});
 
 elements.start.addEventListener('click', async () => {
   if (session || urls.length) return;
+  if (!window.isSecureContext) {
+    display('마이크를 사용하려면 localhost 또는 HTTPS 주소로 열어 주세요.');
+    return;
+  }
   if (!navigator.mediaDevices?.getUserMedia || !window.AudioContext) {
-    display('마이크를 사용할 수 없습니다. localhost에서 지원 브라우저로 열어 주세요.');
+    display('이 브라우저는 마이크 녹음을 지원하지 않습니다. Chrome에서 열거나 시점만 기록을 사용하세요.');
     return;
   }
 
   let active;
+  let failureMessage = '브라우저에서 오디오를 시작할 수 없습니다. 페이지를 새로고침하거나 시점만 기록을 사용하세요.';
   try {
     const context = new AudioContext({ latencyHint: 'interactive' });
     active = { context, chunks: [], events: [], stopFrame: Infinity, stopping: false };
@@ -90,15 +146,20 @@ elements.start.addEventListener('click', async () => {
     active.timeout = setTimeout(() => stop(), limitSeconds * 1000);
     await Promise.all([
       context.resume(),
-      context.audioWorklet.addModule('./capture-worklet.mjs'),
       navigator.mediaDevices.getUserMedia({
         audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
         video: false,
+      }).catch(error => {
+        failureMessage = micError(error);
+        throw error;
       }).then(stream => {
         if (session === active) active.stream = stream;
         else stream.getTracks().forEach(track => track.stop());
       }),
     ]);
+    if (session !== active) return;
+    failureMessage = 'AudioWorklet을 시작할 수 없습니다. localhost 정적 서버와 capture-worklet.mjs 파일을 확인하거나 시점만 기록을 사용하세요.';
+    await context.audioWorklet.addModule('./capture-worklet.mjs');
     if (session !== active) return;
     if (document.hidden || !document.hasFocus() || document.activeElement !== elements.pad) {
       stop();
@@ -116,7 +177,9 @@ elements.start.addEventListener('click', async () => {
       if (data.done) finish(active, active.stopMessage ?? (data.limitReached ? '시간 제한으로 녹음 종료' : undefined));
       else active.chunks.push(data);
     };
-    node.onprocessorerror = () => stop('오디오 처리가 중단되었습니다.');
+    node.onprocessorerror = () => {
+      if (session === active) stop('AudioWorklet 오디오 처리가 중단되었습니다. 페이지를 새로고침한 뒤 다시 시도하세요.');
+    };
     active.stream.getTracks().forEach(track => {
       track.addEventListener('ended', () => {
         if (session === active) stop('마이크 연결이 종료되었습니다.');
@@ -132,17 +195,27 @@ elements.start.addEventListener('click', async () => {
   } catch {
     if (active && session !== active) return;
     if (active) release(active);
-    display('녹음을 시작할 수 없습니다. 마이크 권한과 브라우저를 확인해 주세요.');
+    display(failureMessage);
   }
 });
 
 elements.pad.addEventListener('beforeinput', event => event.preventDefault());
 
 elements.pad.addEventListener('keydown', event => {
-  if (event.repeat || !session?.node || session.stopping ||
+  if (event.repeat || !session || session.stopping ||
       document.activeElement !== elements.pad || document.hidden || !document.hasFocus()) return;
-  const { context, events } = session;
-  events.push(eventFrame(event.timeStamp, performance.now(), context.currentTime, context.sampleRate));
+  const { context, events, startedAt, node } = session;
+  const now = performance.now();
+  if (startedAt !== undefined) {
+    const elapsed = (now - startedAt) / 1000;
+    if (elapsed >= limitSeconds) {
+      stop(timingLimitMessage);
+      return;
+    }
+    events.push(elapsed);
+  } else if (node) {
+    events.push(eventFrame(event.timeStamp, now, context.currentTime, context.sampleRate));
+  }
   elements.counter.textContent = `${events.length}회`;
 });
 
