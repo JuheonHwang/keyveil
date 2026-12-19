@@ -23,12 +23,12 @@ python -m keyveil.benchmark local-data/demo/capture.wav --truth local-data/demo/
 
 Open `local-data/report/index.html` locally. Choose new directories for each run. Omit `--truth` for unlabelled WAV recordings. Counts alone cannot establish accuracy. The HTML contains audio and should stay private.
 
-Browser keydown labels usually lag the acoustic onset. `--offset-ms N` (default `0`) adds N ms to every labelled keydown time, for the input truth and the calibration truth alike. The files you pass are never modified; `results.json` keeps both the shifted `events_s` and `original_events_s`, plus `offset_ms`, and the HTML shows the offset. Shifted times that leave the recording are rejected. Recordings labelled with zero key events (speech only) show just the false-positive count and rate per minute.
+Browser keydown timestamps can precede or follow recorded sounds. Estimate the difference on a separate session. Use a positive offset when the sound arrives later. `--offset-ms N` (default `0`) adds N ms to each keydown timestamp in both sessions. The report preserves the original labels and records the offset. Shifted events must stay inside the recording. For a control with no key presses, the report shows the false-positive count and rate per minute.
 
 An optional fifth detector, `calibrated`, learns from a separate labelled session. Pass both files; the session must differ from the input, and the same or an identical copy of the audio is rejected:
 
 ```sh
-python -m keyveil.benchmark local-data/demo/capture.wav --truth local-data/demo/capture.json --offset-ms 45 \
+python -m keyveil.benchmark local-data/eval/capture.wav --truth local-data/eval/capture.json --offset-ms 45 \
   --calibration-wav local-data/cal/capture.wav --calibration-truth local-data/cal/capture.json --out local-data/report2
 ```
 
