@@ -93,6 +93,8 @@ async function openRecorder(t, { serverMode = false, onCapture, silent = false }
     (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome'),
   ['--headless', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--disable-background-networking',
     '--no-first-run', '--no-default-browser-check', '--disable-sync',
+    '--proxy-server=http://127.0.0.1:9', '--proxy-bypass-list=127.0.0.1;localhost',
+    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost',
     '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', 'about:blank'],
   { stdio: 'ignore' });
   const closed = once(chrome, 'close');
@@ -514,7 +516,7 @@ test('Chrome explains microphone failures and exports timing without audio APIs'
     void 0;
   `);
   assert.deepEqual(await evaluate('Array.from(document.querySelector("#scenario").options, x => x.value)'),
-    ['A', 'B', 'C', 'D', 'E', 'F']);
+    ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I']);
   await evaluate('document.querySelector("#scenario").value = "D"');
   await click('timing');
   assert.equal(await evaluate('document.querySelector("#scenario").disabled'), true);
@@ -574,6 +576,112 @@ test('Chrome explains microphone failures and exports timing without audio APIs'
   await assertCleared();
   assert.equal(await evaluate('document.querySelector("#downloads").hidden && !document.querySelector("#json").hasAttribute("href")'), true);
   assert.equal(await evaluate('audioCalls'), 0);
+});
+
+test('Chrome guides G–I without disrupting anonymous timing or synthetic microphone capture', { timeout: 45000 }, async t => {
+  const { cdp, click, evaluate, press, profile, text, assertCleared } = await openRecorder(t);
+  await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: profile });
+  const select = scenario => evaluate(`(() => {
+    const select = document.querySelector('#scenario');
+    select.value = ${JSON.stringify(scenario)};
+    select.dispatchEvent(new Event('change'));
+  })()`);
+  const hidden = id => evaluate(`document.getElementById(${JSON.stringify(id)}).hidden`);
+  await evaluate(`
+    for (const field of ['key', 'code', 'keyCode']) {
+      Object.defineProperty(KeyboardEvent.prototype, field, {
+        get() { throw new Error('Unexpected key value read'); },
+      });
+    }
+    const schedule = window.setTimeout;
+    window.setTimeout = (callback, duration) => {
+      if (duration === 30000) window.expireRecording = callback;
+      return schedule(callback, duration);
+    };
+  `);
+
+  await select('G');
+  assert.match(await text('scenario-guide'), /약 1초.*약 0.5초.*10회/);
+  assert.match(await text('external-alignment'), /첫 실험 키/);
+  await click('timing');
+  assert.match(await text('scenario-progress'), /첫 키를 누르세요/);
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a' });
+  await press('a', { autoRepeat: true });
+  assert.match(await text('scenario-progress'), /누른 상태를 유지/);
+  await until(async () => /이제 키를 떼세요/.test(await text('scenario-progress')), 'hold elapsed');
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a' });
+  assert.match(await text('scenario-progress'), /1 \/ 10회 완료 · 잠깐 쉬세요/);
+  await until(async () => /다시 누르세요/.test(await text('scenario-progress')), 'pause elapsed');
+  assert.equal(await evaluate('document.activeElement.id'), 'pad');
+  await click('stop');
+  await assertCleared();
+  assert.equal(await hidden('scenario-progress'), true);
+  assert.match(await text('scenario-warning'), /각각 10회/);
+  await click('json');
+  const timing = JSON.parse(await download(profile, 'timing.json'));
+  assert.deepEqual(Object.keys(timing).sort(), ['duration_s', 'events_s', 'releases_s', 'scenario', 'source', 'version']);
+  assert.equal(timing.scenario, 'G');
+  assert.equal(timing.events_s.length, 1);
+  assert.equal(timing.releases_s.length, 1);
+  assert.equal(await evaluate('micCalls'), 0);
+  await click('discard');
+  assert.equal(await hidden('scenario-warning'), true);
+
+  await click('timing');
+  for (let i = 0; i < 10; i++) await press('a');
+  assert.match(await text('scenario-progress'), /10회 완료 · 기록을 종료/);
+  await press('a');
+  assert.match(await text('scenario-progress'), /목표 10회를 초과/);
+  assert.equal(await evaluate('document.activeElement.id'), 'pad');
+  await click('stop');
+  assert.match(await text('scenario-warning'), /각각 10회/);
+  await click('discard');
+
+  await select('H');
+  assert.match(await text('scenario-guide'), /약하게 10회, 보통 세기로 10회, 강하게 10회/);
+  await click('start');
+  await until(async () => (await text('status')) === '녹음 중', 'guided fake microphone');
+  await until(async () => /^-\d+\.\d dBFS$/.test(await text('level')), 'synthetic microphone signal before typing');
+  for (const stage of ['약하게', '보통 세기로', '강하게']) {
+    assert.equal(await text('scenario-progress'), `${stage} 누르기 · 0 / 10회`);
+    for (let i = 0; i < 10; i++) await press('a');
+  }
+  assert.match(await text('scenario-progress'), /30회 완료/);
+  assert.equal(await evaluate('document.activeElement.id'), 'pad');
+  assert.equal(await evaluate('document.querySelector("#stop").disabled'), false);
+  await delay(100);
+  await click('stop');
+  await until(async () => !await hidden('downloads'), 'guided microphone downloads');
+  assert.equal(await hidden('scenario-warning'), true);
+  await click('json');
+  const capture = JSON.parse(await download(profile, 'capture.json'));
+  assert.deepEqual(Object.keys(capture).sort(), ['duration_s', 'events_s', 'releases_s', 'scenario', 'version']);
+  assert.equal(capture.scenario, 'H');
+  assert.equal(capture.events_s.length, 30);
+  assert.equal(capture.releases_s.length, 30);
+  await click('discard');
+
+  await select('I');
+  assert.match(await text('scenario-guide'), /말하면서 30초/);
+  for (const mode of ['timing', 'start']) {
+    await click(mode);
+    await until(async () => !await hidden('scenario-progress'), 'countdown start');
+    assert.match(await text('scenario-progress'), /남은 시간 30초/);
+    await press('a');
+    await until(async () => /남은 시간 29초/.test(await text('scenario-progress')), 'countdown tick');
+    assert.equal(await evaluate('document.activeElement.id'), 'pad');
+    await evaluate('expireRecording()');
+    await until(async () => !await hidden('downloads'), 'timeout downloads');
+    assert.match(await text('status'), /제한으로/);
+    assert.equal(await hidden('scenario-progress'), true);
+    assert.equal(await hidden('scenario-warning'), true);
+    await assertCleared();
+    await click('discard');
+  }
+
+  await select('A');
+  assert.equal(await hidden('scenario-guide'), true);
+  assert.match(await text('external-alignment'), /2초 뒤/);
 });
 
 test('Chrome shows unreliable zero offset and preserves a save when analysis fails', { timeout: 45000 }, async t => {

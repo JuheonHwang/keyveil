@@ -22,6 +22,14 @@ h1 { margin: 0; font-size: clamp(1.8rem, 6vw, 3rem); line-height: 1.15; letter-s
 .readout { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .25rem 1rem; }
 .readout p { margin: 0 0 .8rem; font-weight: 650; }
 #counter { color: #7be9ce; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.scenario-guide {
+  margin: 0 0 1rem;
+  padding: .65rem .85rem;
+  border-left: 3px solid #7be9ce;
+  border-radius: .35rem;
+  background: #101923;
+}
+.scenario-progress { color: #7be9ce; font-variant-numeric: tabular-nums; }
 #pad {
   display: block;
   width: 100%;

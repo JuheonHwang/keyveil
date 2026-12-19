@@ -22,13 +22,16 @@
       <p id="server-notice" class="server-notice" hidden><strong>Mac mini에 녹음 종료 시 자동 저장</strong><br>마이크 오디오와 입력 시점을 함께 보냅니다. 시점만 기록하면 파일을 직접 다운로드할 수 있습니다.</p>
       <div class="mic-settings">
         <label>녹음 시나리오
-          <select id="scenario">
+          <select id="scenario" aria-describedby="scenario-guide">
             <option value="A">A · 느린 타이핑</option>
             <option value="B" selected>B · 보통 속도 타이핑</option>
             <option value="C">C · 빠른 타이핑</option>
             <option value="D">D · 말하면서 타이핑</option>
             <option value="E">E · 말소리만</option>
             <option value="F">F · 기타 소음 (마우스·책상)</option>
+            <option value="G">G · 같은 키 1초씩 누르기</option>
+            <option value="H">H · 같은 키를 세 가지 세기로 누르기</option>
+            <option value="I">I · 30초간 말하면서 타이핑</option>
           </select>
         </label>
         <label>마이크 입력
@@ -43,10 +46,13 @@
         <button id="refresh" type="button">마이크 권한 확인 및 목록 새로고침</button>
       </div>
       <p id="device-status" class="note" role="status"></p>
+      <p id="scenario-guide" class="scenario-guide" hidden></p>
       <div class="readout">
         <p id="status" role="status">녹음 대기</p>
         <p id="counter">누름 0 · 뗌 0</p>
       </div>
+      <p id="scenario-progress" class="scenario-progress" aria-live="polite" hidden></p>
+      <p id="scenario-warning" class="warning" role="status" hidden></p>
       <label for="pad">타이핑 미리보기</label>
       <textarea id="pad" tabindex="-1" aria-describedby="hint" readonly spellcheck="false"
         autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
@@ -63,7 +69,7 @@
         <button id="stop" type="button" disabled>기록 종료</button>
         <button id="discard" type="button" disabled>폐기</button>
       </div>
-      <p id="external-hint" class="note">휴대폰 녹음을 먼저 켜고 시점을 기록하세요. 타이핑 시나리오에서는 키 하나를 한 번 눌렀다 떼고 2초 뒤 타이핑하세요.</p>
+      <p id="external-hint" class="note">휴대폰 녹음을 먼저 켜고 시점을 기록하세요. <span id="external-alignment">타이핑 시나리오에서는 키 하나를 한 번 눌렀다 떼고 2초 뒤 타이핑하세요.</span></p>
       <div id="downloads" class="actions downloads" hidden>
         <a id="wav" download="capture.wav">WAV 다운로드</a>
         <a id="json" download="capture.json">JSON 다운로드</a>
