@@ -273,7 +273,13 @@ def test_failure_leaves_no_output_dir(wav, tmp_path):
 
 
 def test_detectors_imported_lazily(wav, tmp_path, monkeypatch):
-    assert "keyveil.detectors" not in sys.modules
+    root = Path(bm.__file__).resolve().parents[1]
+    r = subprocess.run(
+        [sys.executable, "-c", "import sys; import keyveil.benchmark; "
+         "assert 'keyveil.detectors' not in sys.modules"],
+        cwd=root, capture_output=True, text=True,
+    )
+    assert r.returncode == 0, r.stderr
     # Missing detectors module -> clean error, nothing written
     monkeypatch.setitem(sys.modules, "keyveil.detectors", None)
     out = tmp_path / "o"
@@ -283,6 +289,29 @@ def test_detectors_imported_lazily(wav, tmp_path, monkeypatch):
     fake.detect_all = fake_detect
     monkeypatch.setitem(sys.modules, "keyveil.detectors", fake)
     assert bm.main([str(wav), "--out", str(out)]) == 0
+
+
+@pytest.mark.parametrize("with_truth", [False, True])
+def test_cli_with_actual_detectors(wav, tmp_path, with_truth):
+    root = Path(bm.__file__).resolve().parents[1]
+    out = tmp_path / "report"
+    cmd = [sys.executable, "-m", "keyveil.benchmark", str(wav), "--out", str(out)]
+    if with_truth:
+        cmd += ["--truth", str(write_truth(tmp_path / "capture.json"))]
+    r = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert sorted(p.name for p in out.iterdir()) == ["index.html", "results.json"]
+    res = json.loads((out / "results.json").read_text())
+    assert list(res["detectors"]) == sorted(NAMES)
+    assert (res["truth"] is not None) == with_truth
+    if with_truth:
+        assert res["truth"]["events_s"] == TRUTH
+    for entry in res["detectors"].values():
+        events = entry["events_s"]
+        assert events == sorted(events)
+        assert all(0 <= t <= 1.5 for t in events)
+        assert (entry["metrics"] is not None) == with_truth
+    assert "<html" in (out / "index.html").read_text(encoding="utf-8")
 
 
 def test_module_entrypoint(wav, tmp_path):
