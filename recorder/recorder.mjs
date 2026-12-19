@@ -1,4 +1,4 @@
-import { encodeCapture, eventFrame } from './format.mjs';
+import { encodeCapture, eventFrame, wavSegment } from './format.mjs';
 
 const limitSeconds = 30;
 const signalThreshold = 1 / 65536;
@@ -7,12 +7,27 @@ const timingLimitMessage = '30초 제한으로 시점 기록 종료 · 휴대폰
 const elements = Object.fromEntries(
   ['start', 'timing', 'stop', 'discard', 'pad', 'status', 'counter', 'downloads', 'wav', 'json',
     'server-notice', 'save-status', 'retry', 'device', 'processing', 'refresh', 'device-status',
-    'monitor', 'track-label', 'level', 'waveform', 'no-signal', 'playback', 'rerecord']
+    'monitor', 'track-label', 'level', 'waveform', 'no-signal', 'playback', 'rerecord', 'scenario',
+    'benchmark', 'benchmark-offset', 'detector', 'metrics', 'event-kind', 'event-time',
+    'previous-event', 'next-event', 'play-event', 'segment', 'segment-status']
     .map(id => [id, document.getElementById(id)]),
 );
 let session;
 let urls = [];
 let pendingCapture;
+let localWav;
+let analysis;
+let segmentUrl;
+let eventTimes = [];
+let eventIndex = 0;
+
+const eventKinds = [
+  ['fp_s', '오탐 (FP)'], ['fn_s', '미탐 (FN)'], ['release_s', '키를 뗀 소리 가능성'],
+];
+const metricLabels = [
+  ['precision', '정밀도'], ['recall', '재현율'], ['f1', 'F1'],
+  ['median_abs_error_ms', '절대 오차 중앙값'], ['tp', '정탐 (TP)'], ['fp', '오탐 (FP)'], ['fn', '미탐 (FN)'],
+];
 let saving = false;
 let refreshing = false;
 let deviceListRevision = 0;
@@ -21,6 +36,7 @@ elements['server-notice'].hidden = !serverEnabled;
 
 function updateControls() {
   const busy = Boolean(session || refreshing);
+  elements.scenario.disabled = busy;
   elements.device.disabled = busy;
   elements.processing.disabled = busy;
   elements.refresh.disabled = busy || !media?.enumerateDevices || !media?.getUserMedia;
@@ -32,9 +48,13 @@ function updateControls() {
   elements.downloads.hidden = !urls.length;
 }
 
-function display(message, count = 0) {
+function updateCount(downs, ups) {
+  elements.counter.textContent = `누름 ${downs} · 뗌 ${ups}`;
+}
+
+function display(message, downs = 0, ups = 0) {
   elements.status.textContent = message;
-  elements.counter.textContent = `${count}회`;
+  updateCount(downs, ups);
   updateControls();
 }
 
@@ -128,7 +148,7 @@ async function saveCapture() {
   saving = true;
   updateControls();
   elements.retry.hidden = true;
-  elements['save-status'].textContent = 'Mac mini에 저장 중 · 이 페이지를 열어 두세요.';
+  elements['save-status'].textContent = 'Mac mini 저장 및 분석 중 · 이 페이지를 열어 두세요.';
   window.addEventListener('beforeunload', confirmLeaving);
   try {
     const { wav, truth } = pendingCapture;
@@ -146,10 +166,11 @@ async function saveCapture() {
       signal: AbortSignal.timeout(30000),
     });
     if (response.status !== 201) throw new Error(`HTTP ${response.status}`);
-    const { id } = await response.json();
+    const { id, analysis: result } = await response.json();
     if (typeof id !== 'string' || !id.trim()) throw new Error('Missing capture ID');
     pendingCapture = undefined;
     elements['save-status'].textContent = `Mac mini 저장 완료 · ID ${id}`;
+    if (result !== undefined) renderAnalysis(result);
   } catch {
     elements['save-status'].textContent = 'Mac mini 저장을 확인할 수 없습니다. 다시 시도하거나 파일을 다운로드하세요.';
     elements.retry.hidden = false;
@@ -157,6 +178,102 @@ async function saveCapture() {
     saving = false;
     updateControls();
     window.removeEventListener('beforeunload', confirmLeaving);
+  }
+}
+
+function renderAnalysis(result) {
+  try {
+    if (result) {
+      showBenchmark(result);
+      return;
+    }
+  } catch {
+    analysis = undefined;
+  }
+  elements['save-status'].textContent += ' · 벤치마크를 완료하지 못했습니다.';
+}
+
+function showBenchmark(result) {
+  analysis = result;
+  elements['benchmark-offset'].textContent = result.offset_reliable
+    ? `이번 녹음에서 추정한 보정값 ${result.offset_ms.toFixed(1)} ms`
+    : '보정값 0 ms 적용 · 이번 녹음에서 신뢰할 만한 값을 추정하지 못했습니다.';
+  elements['benchmark-offset'].classList.toggle('warning', !result.offset_reliable);
+  elements.detector.value = 'baseline';
+  updateDetector();
+  elements.benchmark.hidden = false;
+}
+
+function updateDetector() {
+  const entry = analysis.detectors[elements.detector.value];
+  elements.metrics.replaceChildren(...metricLabels.map(([key, label]) => {
+    const cell = document.createElement('div');
+    const term = document.createElement('dt');
+    const value = document.createElement('dd');
+    const number = entry.metrics[key];
+    term.textContent = label;
+    value.textContent = number == null ? '—' :
+      key.endsWith('_ms') ? `${number.toFixed(1)} ms` :
+      ['precision', 'recall', 'f1'].includes(key) ? number.toFixed(2) : String(number);
+    cell.append(term, value);
+    return cell;
+  }));
+  const selected = elements['event-kind'].value || 'fp_s';
+  elements['event-kind'].replaceChildren(...eventKinds.map(([key, label]) =>
+    new Option(`${label} · ${entry[key].length}`, key)));
+  elements['event-kind'].value = selected;
+  updateEventKind();
+}
+
+function updateEventKind() {
+  eventTimes = analysis.detectors[elements.detector.value][elements['event-kind'].value];
+  eventIndex = 0;
+  updateEvent();
+}
+
+function stopSegment() {
+  elements.segment.pause();
+  elements.segment.removeAttribute('src');
+  elements.segment.load();
+  if (segmentUrl) URL.revokeObjectURL(segmentUrl);
+  segmentUrl = undefined;
+  elements['play-event'].textContent = '이 구간 재생';
+  elements['segment-status'].textContent = '';
+}
+
+function updateEvent() {
+  stopSegment();
+  elements['event-time'].textContent = eventTimes.length
+    ? `${eventIndex + 1} / ${eventTimes.length} · ${eventTimes[eventIndex].toFixed(3)}초`
+    : '이 유형의 이벤트가 없습니다.';
+  elements['previous-event'].disabled = eventIndex === 0;
+  elements['next-event'].disabled = eventIndex + 1 >= eventTimes.length;
+  elements['play-event'].disabled = !eventTimes.length;
+}
+
+async function playEvent() {
+  if (segmentUrl) {
+    stopSegment();
+    return;
+  }
+  if (!localWav || !eventTimes.length) return;
+  const clip = wavSegment(localWav, eventTimes[eventIndex]);
+  if (!clip) {
+    elements['segment-status'].textContent = '재생할 수 있는 오디오 구간이 없습니다.';
+    return;
+  }
+  elements.playback.pause();
+  const url = URL.createObjectURL(clip);
+  segmentUrl = url;
+  elements.segment.src = url;
+  elements['play-event'].textContent = '구간 재생 중지';
+  elements['segment-status'].textContent = '구간 재생 중';
+  try {
+    await elements.segment.play();
+  } catch {
+    if (segmentUrl !== url) return;
+    stopSegment();
+    elements['segment-status'].textContent = '구간을 재생할 수 없습니다.';
   }
 }
 
@@ -186,6 +303,7 @@ function release(active) {
 function offerDownloads(truth, message, wav) {
   elements.wav.hidden = !wav;
   if (wav) {
+    localWav = wav;
     elements.wav.href = URL.createObjectURL(new Blob([wav], { type: 'audio/wav' }));
     urls.push(elements.wav.href);
     elements.playback.src = elements.wav.href;
@@ -196,7 +314,7 @@ function offerDownloads(truth, message, wav) {
   elements.json.textContent = `${elements.json.download} 다운로드`;
   elements.json.href = URL.createObjectURL(new Blob([JSON.stringify(truth, null, 2) + '\n'], { type: 'application/json' }));
   urls.push(elements.json.href);
-  display(message, truth.events_s.length);
+  display(message, truth.events_s.length, truth.releases_s.length);
 }
 
 function finish(active, message) {
@@ -207,12 +325,14 @@ function finish(active, message) {
     offerDownloads({
       version: 1,
       duration_s: duration,
-      events_s: active.events.filter(time => time <= duration),
+      events_s: active.events.filter(time => time <= duration).sort((a, b) => a - b),
+      releases_s: active.releases.filter(time => time <= duration).sort((a, b) => a - b),
+      scenario: active.scenario,
       source: 'external',
     }, message ?? '시점 기록 완료 · 휴대폰 녹음을 종료하세요.');
     return;
   }
-  const capture = encodeCapture(active.chunks, active.events, active.context.sampleRate, active.stopFrame);
+  const capture = encodeCapture(active.chunks, active.events, active.context.sampleRate, active.stopFrame, active);
   if (!capture) {
     display(message ?? '저장할 오디오가 없습니다.');
     return;
@@ -248,13 +368,22 @@ function stop(message) {
   active.stream.getTracks().forEach(track => track.stop());
   active.stopMessage = message;
   active.node.port.postMessage('stop');
-  display('녹음 정리 중', active.events.length);
+  display('녹음 정리 중', active.events.length, active.releases.length);
   active.flushTimeout = setTimeout(() => finish(active, active.stopMessage ?? '녹음이 중단되었습니다. 수집된 구간만 저장할 수 있습니다.'), 500);
 }
 
 function discard() {
   if (saving) return;
   if (session) release(session);
+  stopSegment();
+  analysis = undefined;
+  localWav = undefined;
+  eventTimes = [];
+  elements.benchmark.hidden = true;
+  elements.metrics.replaceChildren();
+  elements['event-kind'].replaceChildren();
+  elements['event-time'].textContent = '';
+  elements['benchmark-offset'].textContent = '';
   if (!elements.playback.hidden) {
     elements.playback.removeAttribute('src');
     elements.playback.load();
@@ -293,7 +422,7 @@ function micError(error) {
 elements.timing.addEventListener('click', () => {
   if (session || urls.length || refreshing) return;
   elements.pad.focus();
-  session = { startedAt: performance.now(), events: [] };
+  session = { startedAt: performance.now(), events: [], releases: [], scenario: elements.scenario.value };
   elements.pad.readOnly = false;
   session.timeout = setTimeout(() => stop(timingLimitMessage), limitSeconds * 1000);
   display('시점 기록 중');
@@ -314,7 +443,10 @@ async function startRecording() {
   let failureMessage = '브라우저에서 오디오를 시작할 수 없습니다. 페이지를 새로고침하거나 시점만 기록을 사용하세요.';
   try {
     const context = new AudioContext({ latencyHint: 'interactive' });
-    active = { context, chunks: [], events: [], stopFrame: Infinity, stopping: false };
+    active = {
+      context, chunks: [], events: [], releases: [], scenario: elements.scenario.value,
+      stopFrame: Infinity, stopping: false,
+    };
     session = active;
     const deviceId = elements.device.value;
     const audio = deviceId ? { deviceId: { exact: deviceId } } : {};
@@ -396,23 +528,41 @@ async function startRecording() {
   }
 }
 
-elements.pad.addEventListener('keydown', event => {
-  if (event.repeat || !session || session.stopping ||
+function recordTiming(event) {
+  const active = session;
+  if (event.repeat || !active || active.stopping || elements.pad.readOnly ||
       document.activeElement !== elements.pad || document.hidden || !document.hasFocus()) return;
-  const { context, events, startedAt, node } = session;
+  const { context, events, releases, startedAt } = active;
+  const times = event.type === 'keydown' ? events : releases;
   const now = performance.now();
   if (startedAt !== undefined) {
-    const elapsed = (now - startedAt) / 1000;
-    if (elapsed >= limitSeconds) {
+    if (now - startedAt >= limitSeconds * 1000) {
       stop(timingLimitMessage);
       return;
     }
-    events.push(elapsed);
-  } else if (node) {
-    events.push(eventFrame(event.timeStamp, now, context.currentTime, context.sampleRate));
+    const elapsed = (Math.min(event.timeStamp, now) - startedAt) / 1000;
+    if (elapsed >= 0) times.push(elapsed);
+  } else {
+    times.push(eventFrame(event.timeStamp, now, context.currentTime, context.sampleRate));
   }
-  elements.counter.textContent = `${events.length}회`;
+  updateCount(events.length, releases.length);
+}
+
+elements.pad.addEventListener('keydown', recordTiming);
+elements.pad.addEventListener('keyup', recordTiming);
+elements.detector.addEventListener('change', updateDetector);
+elements['event-kind'].addEventListener('change', updateEventKind);
+elements['previous-event'].addEventListener('click', () => {
+  eventIndex--;
+  updateEvent();
 });
+elements['next-event'].addEventListener('click', () => {
+  eventIndex++;
+  updateEvent();
+});
+elements['play-event'].addEventListener('click', playEvent);
+elements.segment.addEventListener('ended', stopSegment);
+elements.playback.addEventListener('play', stopSegment);
 
 elements.stop.addEventListener('click', () => stop());
 elements.start.addEventListener('click', startRecording);
@@ -429,7 +579,10 @@ window.addEventListener('blur', () => stop());
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) stop();
 });
-window.addEventListener('pagehide', discard);
+window.addEventListener('pagehide', () => {
+  if (saving) stopSegment();
+  else discard();
+});
 media?.addEventListener('devicechange', () => void listDevices().catch(() => {}));
 void listDevices().catch(() => {});
 updateControls();
