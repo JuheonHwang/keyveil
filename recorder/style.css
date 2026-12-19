@@ -51,4 +51,6 @@ button:enabled:hover, a:hover { border-color: #7be9ce; }
 #start:enabled { background: #7be9ce; color: #0c2521; border-color: #7be9ce; }
 button:disabled { opacity: .46; cursor: default; }
 .downloads { padding-top: 1rem; border-top: 1px solid #36485c; }
+.server-notice { margin: 0 0 1rem; padding: .75rem 1rem; border: 1px solid #7be9ce; border-radius: .65rem; background: #152e33; }
+#save-status:empty { margin: 0; }
 .note { margin: 1rem .2rem; font-size: .9rem; }

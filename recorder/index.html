@@ -3,21 +3,23 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <!--KEYVEIL_SERVER-->
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css">
   <script type="module" src="recorder.mjs"></script>
-  <title>KeyVeil · 타이밍 녹음</title>
+  <title>KeyVeil · 타이핑 녹음</title>
 </head>
 <body>
   <main>
     <header>
       <p class="brand">KeyVeil <span>0.1</span></p>
-      <h1>타이밍 녹음</h1>
+      <h1>타이핑 녹음</h1>
       <p>입력 패드에서 키를 누른 시점을 기록합니다. 마이크로 소리도 함께 녹음하거나, 휴대폰으로 소리를 따로 녹음할 수 있습니다. 키 이름과 입력 문자열은 수집하지 않습니다.</p>
     </header>
 
     <section class="panel" aria-label="녹음 제어">
+      <p id="server-notice" class="server-notice" hidden><strong>Mac mini에 녹음 종료 시 자동 저장</strong><br>마이크 오디오와 입력 시점을 함께 보냅니다. 시점만 기록하면 파일을 직접 다운로드할 수 있습니다.</p>
       <div class="readout">
         <p id="status" role="status">녹음 대기</p>
         <p id="counter" aria-label="기록된 입력 횟수">0회</p>
@@ -37,9 +39,11 @@
         <a id="wav" download="capture.wav">WAV 다운로드</a>
         <a id="json" download="capture.json">JSON 다운로드</a>
       </div>
+      <p id="save-status" class="note" role="status"></p>
+      <button id="retry" type="button" hidden>서버 저장 재시도</button>
     </section>
 
-    <p class="note">입력 패드나 창에서 포커스가 벗어나거나 30초가 지나면 기록이 끝납니다. 오디오 녹음에는 주변 소리도 담깁니다. 결과는 다운로드 전까지 이 페이지의 메모리에만 남습니다.</p>
+    <p class="note">입력 패드나 창에서 포커스가 벗어나거나 30초가 지나면 기록이 끝납니다. 오디오 녹음에는 주변 소리도 담깁니다. 다운로드 링크는 이 페이지를 닫을 때까지 사용할 수 있습니다.</p>
   </main>
 </body>
 </html>

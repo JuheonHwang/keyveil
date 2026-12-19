@@ -51,16 +51,26 @@ async function connect(url) {
   };
 }
 
-async function openRecorder(t) {
+async function openRecorder(t, { serverMode = false, onCapture } = {}) {
   const profile = await mkdtemp(join(tmpdir(), 'keyveil-chrome-'));
   const server = createServer(async (request, response) => {
+    if (request.url === '/api/captures' && onCapture) {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      onCapture({ method: request.method, headers: request.headers,
+        body: Buffer.concat(chunks).toString('utf8'), response });
+      return;
+    }
     const name = request.url.slice(1) || 'index.html';
     if (!Object.hasOwn(mime, name)) {
       response.writeHead(404).end();
       return;
     }
-    response.writeHead(200, { 'Content-Type': mime[name] })
-      .end(await readFile(new URL(name, import.meta.url)));
+    let contents = await readFile(new URL(name, import.meta.url), 'utf8');
+    if (name === 'index.html' && serverMode) {
+      contents = contents.replace('<!--KEYVEIL_SERVER-->', '<meta name="keyveil-server" content="enabled">');
+    }
+    response.writeHead(200, { 'Content-Type': mime[name] }).end(contents);
   });
   server.listen(0, '127.0.0.1');
   t.after(() => server.close());
@@ -128,7 +138,14 @@ async function openRecorder(t) {
 }
 
 test('Chrome exports aligned fake-mic data and releases tracks on exit', { timeout: 45000 }, async t => {
-  const { cdp, click, evaluate, press, profile, text } = await openRecorder(t);
+  const requests = [];
+  const { cdp, click, evaluate, press, profile, text } = await openRecorder(t, {
+    onCapture: request => {
+      requests.push(request);
+      request.response.writeHead(500).end();
+    },
+  });
+  assert.equal(await evaluate('document.querySelector("#server-notice").hidden'), true);
   await press('a');
   assert.equal(await text('counter'), '0회');
   assert.equal(await evaluate('micCalls'), 0);
@@ -185,6 +202,59 @@ test('Chrome exports aligned fake-mic data and releases tracks on exit', { timeo
     document.dispatchEvent(new Event('visibilitychange'))`);
   await until(() => evaluate('!document.querySelector("#downloads").hidden'), 'downloads after tab loss');
   assert.deepEqual(await evaluate('tracks.map(track => track.readyState)'), ['ended', 'ended', 'ended']);
+  assert.deepEqual(requests, []);
+});
+
+test('Chrome saves only finished microphone captures and retries with the same downloads', { timeout: 45000 }, async t => {
+  const requests = [];
+  const { cdp, click, evaluate, press, profile, text } = await openRecorder(t, {
+    serverMode: true,
+    onCapture: request => requests.push(request),
+  });
+  assert.equal(await evaluate('document.title'), 'KeyVeil · 타이핑 녹음');
+  assert.equal(await evaluate('document.querySelector("#server-notice").hidden'), false);
+  assert.match(await text('server-notice'), /Mac mini에 녹음 종료 시 자동 저장/);
+  await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: profile });
+
+  await click('timing');
+  await press('a');
+  await click('stop');
+  assert.match(await text('status'), /시점 기록 완료/);
+  assert.equal(await evaluate('document.querySelector("#json").download'), 'timing.json');
+  await click('discard');
+  await click('start');
+  await until(async () => (await text('status')) === '녹음 중', 'fake microphone');
+  await delay(180);
+  await press('a');
+  await delay(120);
+  assert.equal(requests.length, 0);
+
+  await click('stop');
+  const first = await until(() => requests[0], 'automatic POST');
+  assert.equal(first.method, 'POST');
+  assert.equal(first.headers['content-type'], 'application/json');
+  assert.equal(first.headers['x-keyveil'], '1');
+  assert.equal(await evaluate('document.querySelector("#discard").disabled && document.querySelector("#start").disabled'), true);
+  assert.equal(await evaluate('window.dispatchEvent(new Event("beforeunload", { cancelable: true }))'), false);
+  await click('wav');
+  await click('json');
+  const wav = await until(() => readFile(join(profile, 'capture.wav')).catch(() => null), 'WAV download');
+  const truth = JSON.parse(await until(() => readFile(join(profile, 'capture.json'), 'utf8').catch(() => null), 'JSON download'));
+  assert.deepEqual(JSON.parse(first.body), { wav_base64: wav.toString('base64'), truth });
+  assert.ok(truth.events_s.length > 0);
+
+  first.response.writeHead(503).end();
+  await until(async () => /저장을 확인할 수 없습니다/.test(await text('save-status')), 'failed save status');
+  assert.equal(await evaluate('document.querySelector("#retry").hidden'), false);
+  assert.equal(await evaluate('document.querySelector("#downloads").hidden'), false);
+  await click('retry');
+  const second = await until(() => requests[1], 'retry POST');
+  assert.equal(second.body, first.body);
+  second.response.writeHead(201, { 'Content-Type': 'application/json' }).end('{"id":"mock-capture"}');
+  await until(async () => /저장 완료 · ID mock-capture/.test(await text('save-status')), 'success status');
+  assert.equal(await evaluate('document.querySelector("#retry").hidden && !document.querySelector("#discard").disabled'), true);
+  assert.equal(await evaluate('window.dispatchEvent(new Event("beforeunload", { cancelable: true }))'), true);
+  assert.equal(requests.length, 2);
 });
 
 test('Chrome explains microphone failures and exports timing without audio APIs', { timeout: 45000 }, async t => {

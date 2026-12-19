@@ -1,13 +1,18 @@
 import { encodeCapture, eventFrame } from './format.mjs';
 
 const limitSeconds = 30;
+const serverEnabled = Boolean(document.querySelector('meta[name="keyveil-server"][content="enabled"]'));
 const timingLimitMessage = '30초 제한으로 시점 기록 종료 · 휴대폰 녹음을 종료하세요.';
 const elements = Object.fromEntries(
-  ['start', 'timing', 'stop', 'discard', 'pad', 'status', 'counter', 'downloads', 'wav', 'json']
+  ['start', 'timing', 'stop', 'discard', 'pad', 'status', 'counter', 'downloads', 'wav', 'json',
+    'server-notice', 'save-status', 'retry']
     .map(id => [id, document.getElementById(id)]),
 );
 let session;
 let urls = [];
+let pendingCapture;
+let saving = false;
+elements['server-notice'].hidden = !serverEnabled;
 
 function display(message, count = 0) {
   elements.status.textContent = message;
@@ -15,8 +20,50 @@ function display(message, count = 0) {
   elements.start.disabled = Boolean(session || urls.length);
   elements.timing.disabled = elements.start.disabled;
   elements.stop.disabled = !session || session.stopping;
-  elements.discard.disabled = !session && !urls.length;
+  elements.discard.disabled = saving || (!session && !urls.length);
   elements.downloads.hidden = !urls.length;
+}
+
+function confirmLeaving(event) {
+  event.preventDefault();
+  event.returnValue = '';
+}
+
+async function saveCapture() {
+  if (!pendingCapture || saving) return;
+  saving = true;
+  elements.discard.disabled = true;
+  elements.retry.hidden = true;
+  elements['save-status'].textContent = 'Mac mini에 저장 중 · 이 페이지를 열어 두세요.';
+  window.addEventListener('beforeunload', confirmLeaving);
+  try {
+    const { wav, truth } = pendingCapture;
+    const wavBase64 = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result.split(',', 2)[1]);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(new Blob([wav], { type: 'audio/wav' }));
+    });
+    const response = await fetch('/api/captures', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-KeyVeil': '1' },
+      body: JSON.stringify({ wav_base64: wavBase64, truth }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(30000),
+    });
+    if (response.status !== 201) throw new Error(`HTTP ${response.status}`);
+    const { id } = await response.json();
+    if (typeof id !== 'string' || !id.trim()) throw new Error('Missing capture ID');
+    pendingCapture = undefined;
+    elements['save-status'].textContent = `Mac mini 저장 완료 · ID ${id}`;
+  } catch {
+    elements['save-status'].textContent = 'Mac mini 저장을 확인할 수 없습니다. 다시 시도하거나 파일을 다운로드하세요.';
+    elements.retry.hidden = false;
+  } finally {
+    saving = false;
+    elements.discard.disabled = false;
+    window.removeEventListener('beforeunload', confirmLeaving);
+  }
 }
 
 function release(active) {
@@ -65,6 +112,10 @@ function finish(active, message) {
     return;
   }
   offerDownloads(capture.truth, message ?? '녹음 완료', capture.wav);
+  if (serverEnabled) {
+    pendingCapture = capture;
+    void saveCapture();
+  }
 }
 
 function stop(message) {
@@ -89,9 +140,13 @@ function stop(message) {
 }
 
 function discard() {
+  if (saving) return;
   if (session) release(session);
   urls.forEach(url => URL.revokeObjectURL(url));
   urls = [];
+  pendingCapture = undefined;
+  elements.retry.hidden = true;
+  elements['save-status'].textContent = '';
   elements.wav.removeAttribute('href');
   elements.json.removeAttribute('href');
   display('기록이 폐기되었습니다.');
@@ -221,6 +276,7 @@ elements.pad.addEventListener('keydown', event => {
 
 elements.stop.addEventListener('click', () => stop());
 elements.discard.addEventListener('click', discard);
+elements.retry.addEventListener('click', saveCapture);
 elements.pad.addEventListener('blur', () => stop());
 window.addEventListener('blur', () => stop());
 document.addEventListener('visibilitychange', () => {
