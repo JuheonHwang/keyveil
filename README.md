@@ -12,6 +12,18 @@ Use Python 3.10 or later in a virtual environment. From a checkout of this repos
 python -m pip install .
 ```
 
+## Compare press and release replacement (Phase 0.3)
+
+Use one recorder directory per scenario with `capture.wav`, `capture.json` and `analysis.json` in each. From the checkout, run
+
+```sh
+python -m keyveil.experiment local-data/A local-data/B local-data/C local-data/D local-data/E local-data/F --out local-data/run1
+python tools/summarize_experiment.py local-data/run1
+python -m keyveil.listen local-data/run1
+```
+
+Open `local-data/run1/index.html` locally. It embeds all original and processed audio. Each fold trains on the other five recordings. The comparison matches both presses and releases within ±20 ms. Coverage counts either predicted class, while the confusion table checks which class was predicted. The high-band metric measures energy above 1.8 kHz before adding taps. It cannot establish privacy or speech quality.
+
 ## Record and review a session (Phase 0.2)
 
 The [private recorder](docs/serve.md) collects microphone audio plus separate press and release timestamps. Select slow, normal or fast typing (A–C), typing while speaking (D), speech alone (E), or other noise (F). Use non-sensitive material. Timing and audio can reveal private information even without key names.
