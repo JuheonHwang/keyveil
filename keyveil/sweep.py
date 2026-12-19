@@ -27,7 +27,9 @@ def _run_fold(target, training, directory, measure):
     wavfile.write(directory / "original.wav", rate, experiment._pcm16(original[:, 0]))
     variants = {}
     for name, strength in VARIANTS.items():
-        _, rendered, attenuated = experiment._model_audio(audio, rate, frames, strength=strength)
+        add, rendered, attenuated = experiment._model_audio(audio, rate, frames, strength=strength)
+        if strength == 0.0:
+            rendered = add
         rendered = rendered.mean(axis=1, keepdims=True)
         attenuated = attenuated.mean(axis=1, keepdims=True)
         metrics = measure(original, attenuated, rendered, rate, labels, times)
