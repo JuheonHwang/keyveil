@@ -120,13 +120,40 @@ def test_sweep_cli_holds_out_sessions_and_reuses_predictions(sessions, tmp_path,
             assert residuals[0] == 0
             assert np.all(np.diff(residuals) > 0)
             for _, source, attenuated, rendered in calls:
-                np.testing.assert_allclose(rendered - attenuated, calls[0][3] - source, atol=1e-8)
+                # Tap residuals include float32 rounding from the g00 mix and downmix.
+                np.testing.assert_allclose(
+                    rendered - attenuated, calls[0][3] - source,
+                    rtol=0, atol=np.finfo(np.float32).eps,
+                )
         metrics = METRICS if frames else dict.fromkeys(METRICS)
         expected_summary.append({
             "scenario": path.name, "duration_s": 1.0,
             "variants": {name: {"strength": strength, **metrics} for name, strength in STRENGTHS.items()},
         })
     assert json.loads((output / "summary.json").read_text()) == {"sessions": expected_summary}
+
+
+def test_g00_matches_experiment_add_for_long_mono_audio(tmp_path, monkeypatch):
+    rng = np.random.default_rng(42)
+    audio = rng.integers(-16000, 16001, (12 * RATE, 1), dtype=np.int16).astype(np.float32) / 32768
+    frames = list(range(800, len(audio), 400))
+    times = [frame / RATE for frame in frames]
+    target = experiment.Session("A", audio, RATE, times, [], 0.0, True)
+    monkeypatch.setattr(experiment, "_predict", lambda *args: {"down": times, "up": [], "other": []})
+    measured = []
+
+    def measure(original, attenuated, rendered, rate, labels, predictions):
+        measured.append(rendered)
+        return METRICS
+
+    output = tmp_path / "A"
+    sweep._run_fold(target, [], output, measure)
+
+    add, _, _ = experiment._model_audio(audio, RATE, frames)
+    expected = tmp_path / "add.wav"
+    wavfile.write(expected, RATE, experiment._pcm16(add[:, 0]))
+    assert (output / "g00.wav").read_bytes() == expected.read_bytes()
+    np.testing.assert_array_equal(measured[0], add)
 
 
 def test_sweep_validates_duplicate_audio_before_rendering(sessions, tmp_path):
