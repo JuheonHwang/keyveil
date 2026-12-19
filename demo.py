@@ -7,6 +7,7 @@ import sys
 import wave
 
 import numpy as np
+from scipy.io import wavfile
 
 SR = 44100
 DURATION = 4
@@ -23,10 +24,12 @@ def write_wav(path, samples):
 
 
 def read_wav(path):
-    with wave.open(str(path), 'rb') as wav:
-        if wav.getframerate() != SR or wav.getnchannels() != 1 or wav.getsampwidth() != 2:
-            raise ValueError(f'{path}: expected mono 16-bit PCM at {SR} Hz')
-        return np.frombuffer(wav.readframes(wav.getnframes()), dtype='<i2').astype(np.float32) / 32768
+    rate, samples = wavfile.read(path)
+    if rate != SR or samples.ndim != 1 or samples.dtype not in (np.dtype('int16'), np.dtype('float32')):
+        raise ValueError(f'{path}: expected mono int16 or float32 WAV at {SR} Hz')
+    if samples.dtype == np.int16:
+        return samples.astype(np.float32) / 32768
+    return samples
 
 
 def main():
