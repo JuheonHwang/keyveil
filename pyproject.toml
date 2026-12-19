@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "keyveil"
+version = "0.1.0"
+description = "Experimental offline typing sound replacement for recordings"
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "imageio-ffmpeg"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+keyveil = "keyveil.cli:main"
+
+[tool.setuptools]
+packages = ["keyveil"]
