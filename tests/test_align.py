@@ -77,6 +77,29 @@ def test_cli_aligns_synthetic_memo_and_benchmark_accepts_it(memo, tmp_path, brow
 
 
 @pytest.mark.parametrize(
+    ("events", "releases", "scenario", "first_ms", "expected"),
+    [
+        ([0.5, 0.75], [0.48, 0.55, 0.80], "B", "2345", [2.325, 2.395, 2.645]),
+        ([], [0.5], "D", "200", [0.7]),
+        ([], [], "E", "0", []),
+    ],
+)
+def test_cli_preserves_scenario_and_shifts_releases(
+    memo, tmp_path, events, releases, scenario, first_ms, expected,
+):
+    timing = write_timing(
+        tmp_path / "timing.json", events_s=events, releases_s=releases, scenario=scenario,
+    )
+    out = tmp_path / "capture"
+    main([str(memo), str(timing), "--first-ms", first_ms, "--out", str(out)])
+    capture = json.loads((out / "capture.json").read_text())
+    assert set(capture) == {"version", "duration_s", "events_s", "releases_s", "scenario"}
+    assert capture["scenario"] == scenario
+    assert capture["releases_s"] == pytest.approx(expected)
+    assert capture["events_s"] == pytest.approx([2.345, 2.595] if events else [])
+
+
+@pytest.mark.parametrize(
     "changes",
     [
         {"version": True},
@@ -90,6 +113,15 @@ def test_cli_aligns_synthetic_memo_and_benchmark_accepts_it(memo, tmp_path, brow
         {"events_s": [5]},
         {"events_s": [True]},
         {"events_s": [float("nan")]},
+        {"scenario": "B"},
+        {"releases_s": []},
+        {"scenario": "B", "releases_s": [], "text": "synthetic"},
+        {"scenario": "AB", "releases_s": []},
+        {"scenario": "B", "releases_s": [True]},
+        {"scenario": "B", "releases_s": [float("inf")]},
+        {"scenario": "B", "releases_s": [0.75, 0.5]},
+        {"scenario": "B", "releases_s": [5]},
+        {"scenario": "B", "releases_s": [0] * 10_001},
     ],
 )
 def test_rejects_invalid_timing(memo, tmp_path, changes):
@@ -106,6 +138,15 @@ def test_rejects_invalid_or_out_of_bounds_onsets(memo, tmp_path, first_ms):
     out = tmp_path / "capture"
     with pytest.raises(SystemExit, match="2"):
         main([str(memo), str(timing), f"--first-ms={first_ms}", "--out", str(out)])
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(("release", "first_ms"), [(0.4, "0"), (1.5, "2345")])
+def test_rejects_out_of_bounds_aligned_releases(memo, tmp_path, release, first_ms):
+    timing = write_timing(tmp_path / "timing.json", releases_s=[release], scenario="A")
+    out = tmp_path / "capture"
+    with pytest.raises(SystemExit, match="2"):
+        main([str(memo), str(timing), "--first-ms", first_ms, "--out", str(out)])
     assert not out.exists()
 
 
