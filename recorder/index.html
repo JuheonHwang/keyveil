@@ -14,7 +14,7 @@
     <header>
       <p class="brand">KeyVeil <span>0.1</span></p>
       <h1>타이밍 녹음</h1>
-      <p>마이크 소리와 아래 입력 패드에서 키를 누른 시점을 함께 기록합니다. 키 이름과 입력 문자열은 수집하지 않습니다.</p>
+      <p>입력 패드에서 키를 누른 시점을 기록합니다. 마이크로 소리도 함께 녹음하거나, 휴대폰으로 소리를 따로 녹음할 수 있습니다. 키 이름과 입력 문자열은 수집하지 않습니다.</p>
     </header>
 
     <section class="panel" aria-label="녹음 제어">
@@ -24,20 +24,22 @@
       </div>
       <div id="pad" tabindex="-1" role="group" aria-label="타이밍 입력 패드" aria-describedby="hint">
         <strong>타이밍 입력 패드</strong>
-        <span id="hint">녹음을 시작한 뒤 여기서 키를 눌러 주세요.</span>
+        <span id="hint">기록을 시작한 뒤 여기서 키를 눌러 주세요.</span>
       </div>
       <div class="actions">
-        <button id="start" type="button">녹음 시작</button>
-        <button id="stop" type="button" disabled>녹음 종료</button>
+        <button id="start" type="button">마이크 녹음 시작</button>
+        <button id="timing" type="button" aria-describedby="external-hint">시점만 기록</button>
+        <button id="stop" type="button" disabled>기록 종료</button>
         <button id="discard" type="button" disabled>폐기</button>
       </div>
+      <p id="external-hint" class="note">휴대폰 녹음을 먼저 시작하고 <strong>시점만 기록</strong>을 누르세요. 패드에서 키 하나를 한 번 누르고 2초 기다린 뒤 타이핑하세요. 브라우저 기록을 종료한 다음 휴대폰 녹음을 멈추고 <strong>timing.json</strong>을 저장하세요.</p>
       <div id="downloads" class="actions downloads" hidden>
         <a id="wav" download="capture.wav">WAV 다운로드</a>
         <a id="json" download="capture.json">JSON 다운로드</a>
       </div>
     </section>
 
-    <p class="note">입력 패드나 창에서 포커스가 벗어나거나 30초가 지나면 녹음이 끝납니다. 마이크에는 주변 소리도 담깁니다. 결과는 다운로드 전까지 이 페이지의 메모리에만 남습니다.</p>
+    <p class="note">입력 패드나 창에서 포커스가 벗어나거나 30초가 지나면 기록이 끝납니다. 오디오 녹음에는 주변 소리도 담깁니다. 결과는 다운로드 전까지 이 페이지의 메모리에만 남습니다.</p>
   </main>
 </body>
 </html>

@@ -36,7 +36,7 @@ async function connect(url) {
     const request = pending.get(id);
     if (!request) return;
     pending.delete(id);
-    if (error) request.reject(new Error(error.message));
+    if (error) request.reject(new Error(`${request.method}: ${error.message}`));
     else request.resolve(result);
   });
   return {
@@ -44,14 +44,14 @@ async function connect(url) {
     send(method, params = {}) {
       const id = ++nextId;
       return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
+        pending.set(id, { method, resolve, reject });
         socket.send(JSON.stringify({ id, method, params }));
       });
     },
   };
 }
 
-test('Chrome exports aligned fake-mic data and releases the microphone on exit', { timeout: 45000 }, async t => {
+async function openRecorder(t) {
   const profile = await mkdtemp(join(tmpdir(), 'keyveil-chrome-'));
   const server = createServer(async (request, response) => {
     const name = request.url.slice(1) || 'index.html';
@@ -124,6 +124,11 @@ test('Chrome exports aligned fake-mic data and releases the microphone on exit',
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key });
   };
 
+  return { cdp, click, evaluate, press, profile, text };
+}
+
+test('Chrome exports aligned fake-mic data and releases tracks on exit', { timeout: 45000 }, async t => {
+  const { cdp, click, evaluate, press, profile, text } = await openRecorder(t);
   await press('a');
   assert.equal(await text('counter'), '0회');
   assert.equal(await evaluate('micCalls'), 0);
@@ -180,4 +185,100 @@ test('Chrome exports aligned fake-mic data and releases the microphone on exit',
     document.dispatchEvent(new Event('visibilitychange'))`);
   await until(() => evaluate('!document.querySelector("#downloads").hidden'), 'downloads after tab loss');
   assert.deepEqual(await evaluate('tracks.map(track => track.readyState)'), ['ended', 'ended', 'ended']);
+});
+
+test('Chrome explains microphone failures and exports timing without audio APIs', { timeout: 45000 }, async t => {
+  const { cdp, click, evaluate, press, profile, text } = await openRecorder(t);
+  await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: profile });
+  await press('a');
+  await evaluate(`
+    window.syntheticMic = navigator.mediaDevices.getUserMedia;
+    navigator.mediaDevices.getUserMedia = async () => {
+      micCalls++;
+      throw new DOMException('Test device error', window.micErrorName);
+    };
+    void 0;
+  `);
+  for (const [name, message] of [
+    ['NotFoundError', /마이크 입력 장치가 없습니다/],
+    ['NotAllowedError', /마이크 권한이 거부되었습니다/],
+    ['NotReadableError', /다른 앱이나 탭을 닫고/],
+  ]) {
+    await evaluate(`window.micErrorName = ${JSON.stringify(name)}`);
+    await click('start');
+    await until(async () => message.test(await text('status')), name);
+    assert.equal(await evaluate('document.querySelector("#downloads").hidden'), true);
+  }
+
+  await evaluate(`
+    const NativeContext = AudioContext;
+    navigator.mediaDevices.getUserMedia = syntheticMic;
+    window.AudioContext = class extends NativeContext {
+      get audioWorklet() {
+        return { addModule: async () => { throw new Error('Test module failure'); } };
+      }
+    };
+    void 0;
+  `);
+  await click('start');
+  await until(async () => /AudioWorklet을 시작할 수 없습니다/.test(await text('status')), 'worklet failure');
+  assert.deepEqual(await evaluate('tracks.map(track => track.readyState)'), ['ended']);
+
+  await evaluate(`
+    window.audioCalls = 0;
+    window.AudioContext = class {
+      constructor() { audioCalls++; throw new Error('Unexpected AudioContext'); }
+    };
+    navigator.mediaDevices.getUserMedia = async () => {
+      audioCalls++;
+      throw new Error('Unexpected getUserMedia');
+    };
+    for (const field of ['key', 'code', 'keyCode']) {
+      Object.defineProperty(KeyboardEvent.prototype, field, {
+        get() { throw new Error('Unexpected key value read'); },
+      });
+    }
+    void 0;
+  `);
+  await click('timing');
+  assert.equal(await text('status'), '시점 기록 중');
+  assert.equal(await evaluate('document.activeElement.id'), 'pad');
+  await evaluate('document.body.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true }))');
+  assert.equal(await text('counter'), '0회');
+  await delay(40);
+  await press('a');
+  await press('a', { autoRepeat: true });
+  await delay(40);
+  await press('b');
+  assert.equal(await text('counter'), '2회');
+  await evaluate('document.querySelector("#stop").focus()');
+  assert.match(await text('status'), /시점 기록 완료/);
+  assert.equal(await evaluate('!document.querySelector("#downloads").hidden && document.querySelector("#wav").hidden && !document.querySelector("#wav").hasAttribute("href")'), true);
+  await click('json');
+  const raw = await until(() => readFile(join(profile, 'timing.json'), 'utf8').catch(() => null), 'timing download');
+  const timing = JSON.parse(raw);
+  assert.deepEqual(Object.keys(timing).sort(), ['duration_s', 'events_s', 'source', 'version']);
+  assert.equal(timing.version, 1);
+  assert.equal(timing.source, 'external');
+  assert.equal(timing.events_s.length, 2);
+  assert.ok(0 < timing.events_s[0] && timing.events_s[0] < timing.events_s[1] &&
+    timing.events_s[1] <= timing.duration_s && timing.duration_s <= 30);
+  assert.equal(await evaluate('audioCalls'), 0);
+  await click('discard');
+  assert.equal(await evaluate('document.querySelector("#downloads").hidden && !document.querySelector("#json").hasAttribute("href")'), true);
+  await click('timing');
+  await click('stop');
+  assert.match(await text('status'), /시점 기록 완료/);
+  await click('discard');
+  await click('timing');
+  await evaluate('window.dispatchEvent(new Event("blur"))');
+  assert.match(await text('status'), /시점 기록 완료/);
+  await click('discard');
+  await click('timing');
+  await evaluate(`Object.defineProperty(document, 'hidden', { value: true });
+    document.dispatchEvent(new Event('visibilitychange'))`);
+  assert.match(await text('status'), /시점 기록 완료/);
+  await evaluate('window.dispatchEvent(new Event("pagehide"))');
+  assert.equal(await evaluate('document.querySelector("#downloads").hidden && !document.querySelector("#json").hasAttribute("href")'), true);
+  assert.equal(await evaluate('audioCalls'), 0);
 });
