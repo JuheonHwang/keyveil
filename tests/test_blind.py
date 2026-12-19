@@ -100,3 +100,59 @@ def test_invalid_summary_is_rejected(sweep, field, value):
     with pytest.raises(ValueError, match="summary.json"):
         blind.generate(sweep)
     assert not (sweep / "index.html").exists()
+
+
+@pytest.fixture
+def legacy_report(sweep):
+    generated = blind.generate(sweep).read_bytes()
+    embedded = generated[len(blind.HEAD.encode()):-len(blind.PLAYER.encode())]
+    # Noncanonical JSON spacing makes accidental reserialization observable.
+    embedded = embedded.replace(b'id="blind-data">{', b'id="blind-data">{  ', 1)
+    source = sweep / "old.html"
+    source.write_bytes(blind._LEGACY_HEAD.encode() + embedded + blind._LEGACY_PLAYER.encode())
+    return source, embedded
+
+
+def test_upgrade_cli_preserves_embedded_bytes(legacy_report):
+    source, embedded = legacy_report
+    original = source.read_bytes()
+    target = source.with_name("new.html")
+    result = subprocess.run(
+        [sys.executable, "-m", "keyveil.blind", "--upgrade", str(source), str(target)],
+        capture_output=True, text=True, check=True,
+    )
+    assert result.stdout.strip() == str(target)
+    assert source.read_bytes() == original
+    assert target.read_bytes() == blind.HEAD.encode() + embedded + blind.PLAYER.encode()
+    assert 'id="copy-ratings">평가 복사</button>' in target.read_text(encoding="utf-8")
+    second = blind.upgrade(target, source.with_name("second.html"))
+    assert second.read_bytes() == target.read_bytes()
+
+
+@pytest.mark.parametrize("same_file", [False, True])
+def test_upgrade_refuses_to_overwrite(legacy_report, same_file):
+    source, _ = legacy_report
+    target = source if same_file else source.with_name("existing.html")
+    if not same_file:
+        target.write_bytes(b"existing output")
+    original = target.read_bytes()
+    existing_files = set(source.parent.iterdir())
+    with pytest.raises(FileExistsError):
+        blind.upgrade(source, target)
+    assert target.read_bytes() == original
+    assert set(source.parent.iterdir()) == existing_files
+
+
+@pytest.mark.parametrize("marker, replacement", [
+    (b"<!doctype html>", b""),
+    (b'id="A-0"', b'id="A-1"'),
+    (b'id="blind-data">{', b'id="blind-data"><script>{'),
+    (b"requestAnimationFrame(tick);", b""),
+])
+def test_upgrade_rejects_unrecognized_html(legacy_report, marker, replacement):
+    source, _ = legacy_report
+    source.write_bytes(source.read_bytes().replace(marker, replacement, 1))
+    target = source.with_name("new.html")
+    with pytest.raises(ValueError):
+        blind.upgrade(source, target)
+    assert not target.exists()

@@ -4,7 +4,9 @@ import argparse
 import base64
 import io
 import json
+import os
 import random
+import re
 import tempfile
 import uuid
 import wave
@@ -14,6 +16,10 @@ from .listen import SCENARIOS, _number
 
 STRENGTHS = {"g00": 0.0, "g50": 0.5, "g80": 0.8, "g97": 0.97, "g100": 1.0}
 METRICS = ("highband_db", "matched_db", "missed_db", "pattern_corr", "outside_delta_dbfs")
+AUDIO_BLOCK = re.compile(
+    rb'<script type="application/octet-stream" id="([A-F]-[0-5])">[A-Za-z0-9+/]+={0,2}</script>\n'
+)
+DATA_BLOCK = re.compile(rb'<script type="application/json" id="blind-data">([^<]+)</script>\n')
 
 
 def _sessions(raw):
@@ -85,17 +91,56 @@ def generate(directory):
     return target
 
 
+def upgrade(source, target):
+    source, target = Path(source), Path(target)
+    html = source.read_bytes()
+    for head, player in ((_LEGACY_HEAD, _LEGACY_PLAYER), (HEAD, PLAYER)):
+        prefix, suffix = head.encode("utf-8"), player.encode("utf-8")
+        if html.startswith(prefix) and html.endswith(suffix):
+            break
+    else:
+        raise ValueError("지원하는 블라인드 청취 보고서 형식이 아닙니다.")
+
+    start = offset = len(prefix)
+    end = len(html) - len(suffix)
+    for scenario in SCENARIOS:
+        for index in range(6):
+            block = AUDIO_BLOCK.match(html, offset, end)
+            if block is None or block[1] != f"{scenario}-{index}".encode("ascii"):
+                raise ValueError("보고서의 오디오 블록 형식이 올바르지 않습니다.")
+            offset = block.end()
+    data = DATA_BLOCK.fullmatch(html, offset, end)
+    if data is None:
+        raise ValueError("보고서의 데이터 블록 형식이 올바르지 않습니다.")
+    json.loads(data[1])
+
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            output.write(HEAD.encode("utf-8"))
+            output.write(memoryview(html)[start:end])
+            output.write(PLAYER.encode("utf-8"))
+            output.close()
+            os.link(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return target
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="강도별 결과로 오프라인 블라인드 청취 페이지를 생성합니다.")
-    parser.add_argument("directory", type=Path, metavar="DIR")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("directory", type=Path, nargs="?", metavar="DIR")
+    mode.add_argument("--upgrade", type=Path, nargs=2, metavar=("OLD.html", "NEW.html"),
+                      help="기존 보고서의 데이터와 오디오를 유지하고 화면을 업데이트합니다.")
     args = parser.parse_args(argv)
     try:
-        print(generate(args.directory))
+        print(upgrade(*args.upgrade) if args.upgrade else generate(args.directory))
     except (OSError, ValueError, TypeError, KeyError, EOFError, wave.Error) as exc:
         parser.exit(1, f"keyveil.blind: {exc}\n")
 
 
-HEAD = """<!doctype html>
+_LEGACY_HEAD = """<!doctype html>
 <html lang="ko">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -175,7 +220,7 @@ th:first-child { text-align: left; }
 </main>
 """
 
-PLAYER = """<script>
+_LEGACY_PLAYER = """<script>
 "use strict";
 const get = id => document.getElementById(id);
 const report = JSON.parse(get("blind-data").textContent);
@@ -413,6 +458,70 @@ function tick() {
 requestAnimationFrame(tick);
 </script>
 """
+
+
+COPY_STYLES = """#copy-ratings { margin-top: .55rem; background: #e4ceff; border-color: #e4ceff; color: #271a37; font-weight: 700; }
+#copy-status { color: #fbc786; }
+#ratings-text { display: block; width: 100%; margin-top: .4rem; font: inherit; }
+#ratings-text:focus-visible { outline: 2px solid #fbc786; outline-offset: 3px; }
+"""
+
+COPY_UI = """  <button type="button" id="copy-ratings">평가 복사</button>
+  <p id="copy-status" role="status">아직 입력한 평가가 없습니다.</p>
+  <div id="copy-fallback" hidden>
+    <label for="ratings-text">평가 텍스트</label>
+    <textarea id="ratings-text" rows="5" readonly></textarea>
+  </div>
+"""
+
+COPY_SCRIPT = """const copyStatus = get("copy-status");
+const copyFallback = get("copy-fallback");
+const ratingsText = get("ratings-text");
+const emptyRatings = "아직 입력한 평가가 없습니다.";
+const scores = ["1", "2", "3", "4", "5"];
+
+function scoredRows() {
+  return sessions.flatMap(({scenario}) => variantButtons.flatMap((button, index) => {
+    const rating = ratings[scenario + "-" + index];
+    const naturalness = scores.includes(rating?.naturalness) ? rating.naturalness : "—";
+    const voice = scores.includes(rating?.voice) ? rating.voice : "—";
+    if (naturalness === "—" && voice === "—") return [];
+    return [[scenario, button.textContent, naturalness, voice].join("\\t")];
+  }));
+}
+
+function resetCopy() {
+  copyFallback.hidden = true;
+  copyStatus.textContent = scoredRows().length ? "" : emptyRatings;
+}
+
+for (const input of ratingInputs) input.addEventListener("change", resetCopy);
+
+get("copy-ratings").onclick = async () => {
+  const rows = scoredRows();
+  if (!rows.length) {
+    resetCopy();
+    return;
+  }
+  const text = ["세션\\t버전\\t자연스러움\\t음성 선명도", ...rows].join("\\n");
+  ratingsText.value = text;
+  copyFallback.hidden = false;
+  copyStatus.textContent = "아래 텍스트를 선택해 복사할 수 있습니다.";
+  try {
+    await navigator.clipboard.writeText(text);
+    if (!copyFallback.hidden && ratingsText.value === text) copyStatus.textContent = "평가를 복사했습니다.";
+  } catch {
+    if (copyFallback.hidden || ratingsText.value !== text) return;
+    ratingsText.focus();
+    ratingsText.select();
+  }
+};
+resetCopy();
+
+"""
+
+HEAD = _LEGACY_HEAD.replace("</style>", COPY_STYLES + "</style>").replace("</header>", COPY_UI + "</header>")
+PLAYER = _LEGACY_PLAYER.replace("function showRatings()", COPY_SCRIPT + "function showRatings()")
 
 
 if __name__ == "__main__":
