@@ -108,7 +108,7 @@ def _lowpass(rate):
     return butter(2, min(650, rate / 8), "lowpass", fs=rate, output="sos")
 
 
-def _model_audio(audio, rate, frames):
+def _model_audio(audio, rate, frames, *, strength=0.97):
     if not frames:
         return audio, audio, audio
 
@@ -128,7 +128,7 @@ def _model_audio(audio, rate, frames):
         tap = dsp._tap(rate, rng)[: len(audio) - frame]
         taps[frame : frame + len(tap)] += tap[:, None]
 
-    gain = (0.97 * (1 - remaining))[:, None]
+    gain = (strength * (1 - remaining))[:, None]
     low = sosfiltfilt(_lowpass(rate), audio, axis=0, padtype="even", padlen=min(9, len(audio) - 1))
     attenuated = np.clip(audio + (low - audio) * gain, -1, 1)
     return np.clip(audio + taps, -1, 1), np.clip(attenuated + taps, -1, 1), attenuated
