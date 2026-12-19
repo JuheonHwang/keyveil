@@ -12,6 +12,17 @@ Use Python 3.10 or later in a virtual environment. From a checkout of this repos
 python -m pip install .
 ```
 
+## Review missed sounds (Phase 0.6)
+
+Record A–F once each using the [recorder](recorder/README.md). Optionally append G (held presses), H (three intensity blocks) and I (new speech with typing) as additional session directories before `--out`. Keep the output private. The review page embeds original audio.
+
+```sh
+python -m keyveil.audit local-data/A local-data/B local-data/C local-data/D local-data/E local-data/F --out local-data/audit1
+python -m keyveil.review06 local-data/audit1
+```
+
+Open `local-data/audit1/index.html` to listen around missed presses and releases. A–F use leave-one-session-out evaluation. The fixed Phase 0.3 model uses only A–F for training when evaluating G–I. Compare raw and offset-adjusted timing scores separately. Nearby speech, adjacent events and background noise can contribute to a peak. A timing match alone cannot establish which sound produced it.
+
 ## Evaluate transient detectors (Phase 0.5)
 
 Use one session per scenario with the same files as Phase 0.3. Each detector trains on the five other sessions. All renders use the 97% peak blend. Keep the output private.
