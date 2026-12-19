@@ -11,6 +11,7 @@ import threading
 import types
 import wave
 from contextlib import closing
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -22,6 +23,11 @@ HEADERS = {"Origin": ORIGIN, "Host": HOST, "Content-Type": "application/json", "
 REPORT_LOGIN = "listener@example.com"
 LOGIN_HEADER = "Tailscale-User-Login"
 REPORT_HTML = b"<!doctype html><style>body{color:red}</style><script>document.title='Report'</script>"
+BLIND_REPORT_HTML = REPORT_HTML.replace(b"'Report'", b"'Blind report'")
+REPORT_ROUTES = [
+    pytest.param("report", "/report", "report", REPORT_HTML, id="report"),
+    pytest.param("blind", "/blind", "blind_report", BLIND_REPORT_HTML, id="blind"),
+]
 
 
 def make_wav(frames=800, rate=8_000, channels=1, width=2):
@@ -44,10 +50,15 @@ def payload(wav=None, **truth):
 @pytest.fixture
 def server(tmp_path, request):
     options = {}
-    if getattr(request, "param", False):
+    mode = getattr(request, "param", None)
+    if mode in ("report", "both"):
         report = tmp_path.resolve() / "fixture.html"
         report.write_bytes(REPORT_HTML)
-        options = {"report": report, "report_user": REPORT_LOGIN}
+        options.update(report=report, report_user=REPORT_LOGIN)
+    if mode in ("blind", "both"):
+        report = tmp_path.resolve() / "blind-fixture.html"
+        report.write_bytes(BLIND_REPORT_HTML)
+        options.update(blind_report=report, report_user=REPORT_LOGIN)
     with serve.CaptureServer(0, [ORIGIN, "https://second.example"], tmp_path / "inbox", **options) as server:
         worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         worker.start()
@@ -98,88 +109,127 @@ def test_recorder_assets_and_response_policy(server):
 
 def test_report_disabled_by_default(server):
     headers = {LOGIN_HEADER: REPORT_LOGIN}
-    assert request(server, "GET", "/report", headers=headers)[0] == 404
-    assert b'href="/report"' not in request(server, "GET", "/", headers=headers)[2]
+    for route in ("/report", "/blind"):
+        assert request(server, "GET", route, headers=headers)[0] == 404
+        assert f'href="{route}"'.encode() not in request(server, "GET", "/", headers=headers)[2]
 
 
-@pytest.mark.parametrize("flags", [["--report", "fixture.html"], ["--report-user", REPORT_LOGIN]])
-def test_report_flags_required_together(flags, capsys):
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        (["--report", "fixture.html"], "--report and --report-user must be provided together"),
+        (["--report-user", REPORT_LOGIN], "--report and --report-user must be provided together"),
+        (["--blind-report", "fixture.html"], "--blind-report and --report-user must be provided together"),
+        (["--blind-report", "fixture.html", "--report-user", ""], "--report-user must be a single nonempty login"),
+    ],
+)
+def test_report_flags_required_together(flags, message, capsys):
     with pytest.raises(SystemExit) as error:
         serve.main(["--origin", ORIGIN, *flags])
     assert error.value.code == 2
-    assert "--report and --report-user must be provided together" in capsys.readouterr().err
+    assert message in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("server", [True], indirect=True)
-def test_report_identity_and_response_policy(server):
+def test_cli_passes_both_report_paths(tmp_path, monkeypatch):
+    capture_server = MagicMock()
+    monkeypatch.setattr(serve, "CaptureServer", capture_server)
+    report, blind_report, output = (tmp_path / name for name in ("report.html", "blind.html", "inbox"))
+    serve.main([
+        "--origin", ORIGIN, "--output", str(output), "--report", str(report),
+        "--blind-report", str(blind_report), "--report-user", REPORT_LOGIN,
+    ])
+    capture_server.assert_called_once_with(
+        8766, [ORIGIN], output, report=report, blind_report=blind_report, report_user=REPORT_LOGIN,
+    )
+
+
+@pytest.mark.parametrize("server,route,attribute,html", REPORT_ROUTES, indirect=["server"])
+def test_report_identity_and_response_policy(server, route, attribute, html):
+    link = f'href="{route}"'.encode()
     for headers in ({}, {LOGIN_HEADER: "other@example.com"}, {LOGIN_HEADER: f"{REPORT_LOGIN}, {REPORT_LOGIN}"}):
-        assert request(server, "GET", "/report", headers=headers)[0] == 404
-        assert request(server, "HEAD", "/report", headers=headers)[0] == 404
-        assert b'href="/report"' not in request(server, "GET", "/", headers=headers)[2]
+        assert request(server, "GET", route, headers=headers)[0] == 404
+        assert request(server, "HEAD", route, headers=headers)[0] == 404
+        assert link not in request(server, "GET", "/", headers=headers)[2]
     headers = {LOGIN_HEADER.lower(): REPORT_LOGIN.upper()}
     root_status, root_headers, root_body = request(server, "GET", "/", headers=headers)
     assert root_status == 200
-    assert b'href="/report"' in root_body.split(b"<header>", 1)[1].split(b"</header>", 1)[0]
+    assert link in root_body.split(b"<header>", 1)[1].split(b"</header>", 1)[0]
+    other = "/blind" if route == "/report" else "/report"
+    assert f'href="{other}"'.encode() not in root_body
+    assert request(server, "GET", other, headers=headers)[0] == 404
     assert REPORT_LOGIN.encode() not in root_body
-    assert b"fixture.html" not in root_body
+    assert getattr(server, attribute).name.encode() not in root_body
     assert root_headers["Content-Security-Policy"] == serve.CSP
 
-    status, report_headers, body = request(server, "GET", "/report", headers=headers)
-    assert (status, body) == (200, REPORT_HTML)
+    status, report_headers, body = request(server, "GET", route, headers=headers)
+    assert (status, body) == (200, html)
     assert report_headers["Content-Type"] == "text/html; charset=utf-8"
-    assert report_headers["Content-Length"] == str(len(REPORT_HTML))
+    assert report_headers["Content-Length"] == str(len(html))
     assert report_headers["Cache-Control"] == "no-store"
     assert report_headers["Referrer-Policy"] == "no-referrer"
     assert report_headers["X-Frame-Options"] == "DENY"
+    assert report_headers["X-Content-Type-Options"] == "nosniff"
+    assert report_headers["Permissions-Policy"] == "microphone=(), camera=()"
     assert set(report_headers["Content-Security-Policy"].split("; ")) == {
         "default-src 'none'", "script-src 'unsafe-inline'", "style-src 'unsafe-inline'",
         "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'",
     }
-    status, head_headers, body = request(server, "HEAD", "/report", headers=headers)
+    status, head_headers, body = request(server, "HEAD", route, headers=headers)
     assert (status, body) == (200, b"")
     assert {k: v for k, v in head_headers.items() if k != "Date"} == {
         k: v for k, v in report_headers.items() if k != "Date"
     }
 
 
-@pytest.mark.parametrize("server", [True], indirect=True)
-def test_report_duplicate_header_rejected(server):
+@pytest.mark.parametrize(("server", "route"), [("report", "/report"), ("blind", "/blind")], indirect=["server"])
+def test_report_duplicate_header_rejected(server, route):
     with closing(http.client.HTTPConnection(*server.server_address, timeout=3)) as connection:
-        connection.putrequest("GET", "/report")
+        connection.putrequest("GET", route)
         connection.putheader(LOGIN_HEADER, REPORT_LOGIN)
         connection.putheader(LOGIN_HEADER.lower(), REPORT_LOGIN)
         connection.endheaders()
         assert connection.getresponse().status == 404
 
 
-@pytest.mark.parametrize("server", [True], indirect=True)
-def test_report_rejects_other_targets_and_nonregular_files(server):
+@pytest.mark.parametrize("server,route,attribute,html", REPORT_ROUTES, indirect=["server"])
+def test_report_rejects_other_targets_and_nonregular_files(server, route, attribute, html):
+    report = getattr(server, attribute)
     headers = {LOGIN_HEADER: REPORT_LOGIN}
-    for path in ("/report/", "/report?x=1", "//report", "/%72eport", "/../report", "/report/../fixture.html",
-                 "/report/%2e%2e/fixture.html", "/fixture.html"):
+    encoded_route = f"/%{ord(route[1]):02x}{route[2:]}"
+    for path in (route + "/", route + "?x=1", "/" + route, encoded_route, "/.." + route,
+                 f"{route}/../{report.name}", f"{route}/%2e%2e/{report.name}", f"/{report.name}"):
         assert request(server, "GET", path, headers=headers)[0] == 404
-    assert request(server, "POST", "/report", headers=headers)[0] == 404
+    assert request(server, "POST", route, headers=headers)[0] == 404
 
-    report = server.report
     report.unlink()
-    assert request(server, "GET", "/report", headers=headers)[0] == 404
+    assert request(server, "GET", route, headers=headers)[0] == 404
     report.mkdir()
-    assert request(server, "GET", "/report", headers=headers)[0] == 404
+    assert request(server, "GET", route, headers=headers)[0] == 404
     report.rmdir()
     os.mkfifo(report)
-    assert request(server, "GET", "/report", headers=headers)[0] == 404
+    assert request(server, "GET", route, headers=headers)[0] == 404
     report.unlink()
     other = report.with_name("other.html")
-    other.write_bytes(REPORT_HTML)
+    other.write_bytes(html)
     report.symlink_to(other)
-    assert request(server, "GET", "/report", headers=headers)[0] == 404
+    assert request(server, "GET", route, headers=headers)[0] == 404
     alias = report.with_name("alias")
     alias.symlink_to(report.parent, target_is_directory=True)
-    server.report = alias / other.name
-    assert request(server, "GET", "/report", headers=headers)[0] == 404
+    setattr(server, attribute, alias / other.name)
+    assert request(server, "GET", route, headers=headers)[0] == 404
 
 
-@pytest.mark.parametrize("server", [True], indirect=True)
+@pytest.mark.parametrize("server", ["both"], indirect=True)
+def test_reports_can_be_enabled_together(server):
+    headers = {LOGIN_HEADER: REPORT_LOGIN}
+    body = request(server, "GET", "/", headers=headers)[2]
+    assert serve.REPORT_LINK in body
+    assert serve.BLIND_REPORT_LINK in body
+    assert request(server, "GET", "/report", headers=headers)[2] == REPORT_HTML
+    assert request(server, "GET", "/blind", headers=headers)[2] == BLIND_REPORT_HTML
+
+
+@pytest.mark.parametrize("server", ["report"], indirect=True)
 def test_report_streams_large_html(server):
     block = b"x" * (1024 * 1024)
     with server.report.open("wb") as report:
