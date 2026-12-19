@@ -15,6 +15,7 @@ const mime = {
   'capture-worklet.mjs': 'text/javascript',
   'format.mjs': 'text/javascript',
 };
+const previewText = '한글 입력 미리보기';
 
 async function until(check, label) {
   const deadline = Date.now() + 8000;
@@ -24,6 +25,18 @@ async function until(check, label) {
     await delay(30);
   }
   throw new Error(`Timed out waiting for ${label}`);
+}
+
+function download(profile, name) {
+  return until(async () => {
+    const bytes = await readFile(join(profile, name)).catch(() => null);
+    if (!bytes) return;
+    if (name.endsWith('.wav')) {
+      if (bytes.length >= 44 && bytes.length === bytes.readUInt32LE(40) + 44) return bytes;
+    } else if (bytes.at(-1) === 10) {
+      return bytes.toString('utf8');
+    }
+  }, `${name} download`);
 }
 
 async function connect(url) {
@@ -133,19 +146,26 @@ async function openRecorder(t, { serverMode = false, onCapture } = {}) {
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, ...options });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key });
   };
+  const preview = () => evaluate(`(() => {
+    const pad = document.querySelector('#pad');
+    return { value: pad.value, readOnly: pad.readOnly };
+  })()`);
+  const insert = text => cdp.send('Input.insertText', { text });
+  const assertCleared = async () => assert.deepEqual(await preview(), { value: '', readOnly: true });
 
-  return { cdp, click, evaluate, press, profile, text };
+  return { cdp, click, evaluate, press, profile, text, preview, insert, assertCleared };
 }
 
 test('Chrome exports aligned fake-mic data and releases tracks on exit', { timeout: 45000 }, async t => {
   const requests = [];
-  const { cdp, click, evaluate, press, profile, text } = await openRecorder(t, {
+  const { cdp, click, evaluate, press, profile, text, preview, insert, assertCleared } = await openRecorder(t, {
     onCapture: request => {
       requests.push(request);
       request.response.writeHead(500).end();
     },
   });
   assert.equal(await evaluate('document.querySelector("#server-notice").hidden'), true);
+  await assertCleared();
   await press('a');
   assert.equal(await text('counter'), '0회');
   assert.equal(await evaluate('micCalls'), 0);
@@ -157,17 +177,20 @@ test('Chrome exports aligned fake-mic data and releases tracks on exit', { timeo
   await press('a', { autoRepeat: true });
   await press('b');
   assert.equal(await text('counter'), '2회');
-  assert.equal(await evaluate('document.querySelector("#pad").isContentEditable'), false);
+  await insert(previewText);
+  assert.deepEqual(await preview(), { value: previewText, readOnly: false });
   await delay(180);
 
   await press('Tab', { windowsVirtualKeyCode: 9, code: 'Tab' });
+  await assertCleared();
   await until(() => evaluate('!document.querySelector("#downloads").hidden'), 'downloads after pad blur');
   assert.deepEqual(await evaluate('tracks.map(track => track.readyState)'), ['ended']);
   await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: profile });
   await click('wav');
   await click('json');
-  const wav = await until(() => readFile(join(profile, 'capture.wav')).catch(() => null), 'WAV download');
-  const json = await until(() => readFile(join(profile, 'capture.json'), 'utf8').catch(() => null), 'JSON download');
+  const wav = await download(profile, 'capture.wav');
+  const json = await download(profile, 'capture.json');
+  assert.ok(!json.includes(previewText));
   const truth = JSON.parse(json);
   assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
   assert.equal(wav.readUInt16LE(20), 1);
@@ -189,17 +212,21 @@ test('Chrome exports aligned fake-mic data and releases tracks on exit', { timeo
   assert.equal(await evaluate('document.querySelector("#wav").hasAttribute("href")'), false);
   await click('start');
   await until(async () => (await text('status')) === '녹음 중', 'second recording');
+  await insert(previewText);
   await delay(120);
   await evaluate('window.dispatchEvent(new Event("blur"))');
+  await assertCleared();
   await until(() => evaluate('!document.querySelector("#downloads").hidden'), 'downloads after window blur');
   assert.deepEqual(await evaluate('tracks.map(track => track.readyState)'), ['ended', 'ended']);
 
   await click('discard');
   await click('start');
   await until(async () => (await text('status')) === '녹음 중', 'third recording');
+  await insert(previewText);
   await delay(120);
   await evaluate(`Object.defineProperty(document, 'hidden', { value: true });
     document.dispatchEvent(new Event('visibilitychange'))`);
+  await assertCleared();
   await until(() => evaluate('!document.querySelector("#downloads").hidden'), 'downloads after tab loss');
   assert.deepEqual(await evaluate('tracks.map(track => track.readyState)'), ['ended', 'ended', 'ended']);
   assert.deepEqual(requests, []);
@@ -207,7 +234,7 @@ test('Chrome exports aligned fake-mic data and releases tracks on exit', { timeo
 
 test('Chrome saves only finished microphone captures and retries with the same downloads', { timeout: 45000 }, async t => {
   const requests = [];
-  const { cdp, click, evaluate, press, profile, text } = await openRecorder(t, {
+  const { cdp, click, evaluate, press, profile, text, preview, insert, assertCleared } = await openRecorder(t, {
     serverMode: true,
     onCapture: request => requests.push(request),
   });
@@ -218,19 +245,47 @@ test('Chrome saves only finished microphone captures and retries with the same d
 
   await click('timing');
   await press('a');
+  await insert(previewText);
+  assert.deepEqual(await preview(), { value: previewText, readOnly: false });
   await click('stop');
+  await assertCleared();
   assert.match(await text('status'), /시점 기록 완료/);
   assert.equal(await evaluate('document.querySelector("#json").download'), 'timing.json');
   await click('discard');
+  await evaluate(`
+    const getUserMedia = navigator.mediaDevices.getUserMedia;
+    const permission = new Promise(resolve => { window.allowMic = resolve; });
+    navigator.mediaDevices.getUserMedia = async () => {
+      await permission;
+      return getUserMedia();
+    };
+  `);
   await click('start');
+  assert.equal(await text('status'), '마이크 연결 중');
+  assert.equal(await evaluate('document.activeElement.id'), 'pad');
+  await insert(previewText);
+  await assertCleared();
+  await evaluate('allowMic()');
   await until(async () => (await text('status')) === '녹음 중', 'fake microphone');
   await delay(180);
-  await press('a');
+  await cdp.send('Input.imeSetComposition', { text: 'ㅎ', selectionStart: 1, selectionEnd: 1 });
+  assert.deepEqual(await preview(), { value: 'ㅎ', readOnly: false });
+  await cdp.send('Input.imeSetComposition', { text: '한', selectionStart: 1, selectionEnd: 1 });
+  assert.deepEqual(await preview(), { value: '한', readOnly: false });
+  await insert('한');
+  await insert('x');
+  await press('Backspace', { windowsVirtualKeyCode: 8, code: 'Backspace' });
+  assert.deepEqual(await preview(), { value: '한', readOnly: false });
+  await press('Enter', { windowsVirtualKeyCode: 13, code: 'Enter', text: '\r' });
+  await insert(previewText);
+  assert.deepEqual(await preview(), { value: `한\n${previewText}`, readOnly: false });
   await delay(120);
   assert.equal(requests.length, 0);
 
   await click('stop');
+  await assertCleared();
   const first = await until(() => requests[0], 'automatic POST');
+  assert.ok(!first.body.includes(previewText));
   assert.equal(first.method, 'POST');
   assert.equal(first.headers['content-type'], 'application/json');
   assert.equal(first.headers['x-keyveil'], '1');
@@ -238,8 +293,11 @@ test('Chrome saves only finished microphone captures and retries with the same d
   assert.equal(await evaluate('window.dispatchEvent(new Event("beforeunload", { cancelable: true }))'), false);
   await click('wav');
   await click('json');
-  const wav = await until(() => readFile(join(profile, 'capture.wav')).catch(() => null), 'WAV download');
-  const truth = JSON.parse(await until(() => readFile(join(profile, 'capture.json'), 'utf8').catch(() => null), 'JSON download'));
+  const wav = await download(profile, 'capture.wav');
+  const json = await download(profile, 'capture.json');
+  assert.ok(!json.includes(previewText));
+  const truth = JSON.parse(json);
+  assert.deepEqual(Object.keys(truth).sort(), ['duration_s', 'events_s', 'version']);
   assert.deepEqual(JSON.parse(first.body), { wav_base64: wav.toString('base64'), truth });
   assert.ok(truth.events_s.length > 0);
 
@@ -258,7 +316,7 @@ test('Chrome saves only finished microphone captures and retries with the same d
 });
 
 test('Chrome explains microphone failures and exports timing without audio APIs', { timeout: 45000 }, async t => {
-  const { cdp, click, evaluate, press, profile, text } = await openRecorder(t);
+  const { cdp, click, evaluate, press, profile, text, preview, insert, assertCleared } = await openRecorder(t);
   await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: profile });
   await press('a');
   await evaluate(`
@@ -321,11 +379,15 @@ test('Chrome explains microphone failures and exports timing without audio APIs'
   await delay(40);
   await press('b');
   assert.equal(await text('counter'), '2회');
+  await insert(previewText);
+  assert.deepEqual(await preview(), { value: previewText, readOnly: false });
   await evaluate('document.querySelector("#stop").focus()');
+  await assertCleared();
   assert.match(await text('status'), /시점 기록 완료/);
   assert.equal(await evaluate('!document.querySelector("#downloads").hidden && document.querySelector("#wav").hidden && !document.querySelector("#wav").hasAttribute("href")'), true);
   await click('json');
-  const raw = await until(() => readFile(join(profile, 'timing.json'), 'utf8').catch(() => null), 'timing download');
+  const raw = await download(profile, 'timing.json');
+  assert.ok(!raw.includes(previewText));
   const timing = JSON.parse(raw);
   assert.deepEqual(Object.keys(timing).sort(), ['duration_s', 'events_s', 'source', 'version']);
   assert.equal(timing.version, 1);
@@ -337,18 +399,26 @@ test('Chrome explains microphone failures and exports timing without audio APIs'
   await click('discard');
   assert.equal(await evaluate('document.querySelector("#downloads").hidden && !document.querySelector("#json").hasAttribute("href")'), true);
   await click('timing');
-  await click('stop');
-  assert.match(await text('status'), /시점 기록 완료/);
+  await insert(previewText);
+  await click('discard');
+  await assertCleared();
+  await evaluate(`
+    const schedule = window.setTimeout;
+    window.setTimeout = (callback, duration) => {
+      if (duration === 30000) window.expireRecording = callback;
+      return schedule(callback, duration);
+    };
+  `);
+  await click('timing');
+  await insert(previewText);
+  await evaluate('expireRecording()');
+  await assertCleared();
+  assert.match(await text('status'), /30초 제한/);
   await click('discard');
   await click('timing');
-  await evaluate('window.dispatchEvent(new Event("blur"))');
-  assert.match(await text('status'), /시점 기록 완료/);
-  await click('discard');
-  await click('timing');
-  await evaluate(`Object.defineProperty(document, 'hidden', { value: true });
-    document.dispatchEvent(new Event('visibilitychange'))`);
-  assert.match(await text('status'), /시점 기록 완료/);
+  await insert(previewText);
   await evaluate('window.dispatchEvent(new Event("pagehide"))');
+  await assertCleared();
   assert.equal(await evaluate('document.querySelector("#downloads").hidden && !document.querySelector("#json").hasAttribute("href")'), true);
   assert.equal(await evaluate('audioCalls'), 0);
 });
