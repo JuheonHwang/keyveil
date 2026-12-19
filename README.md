@@ -25,6 +25,8 @@ Open `local-data/report/index.html` locally. Choose new directories for each run
 
 To collect a labelled session, run `python -m http.server 8765 --bind 127.0.0.1 --directory recorder` and open [the recorder](http://127.0.0.1:8765/). Use non-sensitive input. Browser keydown times approximate acoustic onsets and may include device latency. Keep the exported WAV and JSON together under `local-data/` and substitute their paths above.
 
+For a microphone on another computer, follow the [private recording server guide](docs/serve.md). The server page announces automatic saving before capture. Microphone recordings and timing labels are uploaded to your configured host when recording ends. The static recorder keeps its original download-only behavior.
+
 ## Process a recording
 
 ```sh
