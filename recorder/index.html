@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; media-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none'">
   <!--KEYVEIL_SERVER-->
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css">
@@ -20,6 +20,19 @@
 
     <section class="panel" aria-label="녹음 제어">
       <p id="server-notice" class="server-notice" hidden><strong>Mac mini에 녹음 종료 시 자동 저장</strong><br>마이크 오디오와 입력 시점을 함께 보냅니다. 시점만 기록하면 파일을 직접 다운로드할 수 있습니다.</p>
+      <div class="mic-settings">
+        <label>마이크 입력
+          <select id="device"><option value="">브라우저 기본 장치</option></select>
+        </label>
+        <label>오디오 처리
+          <select id="processing">
+            <option value="default">브라우저 기본</option>
+            <option value="raw">처리 끄기 (에코 제거·잡음 억제·자동 게인)</option>
+          </select>
+        </label>
+        <button id="refresh" type="button">마이크 권한 확인 및 목록 새로고침</button>
+      </div>
+      <p id="device-status" class="note" role="status"></p>
       <div class="readout">
         <p id="status" role="status">녹음 대기</p>
         <p id="counter" aria-label="기록된 입력 횟수">0회</p>
@@ -28,6 +41,12 @@
       <textarea id="pad" tabindex="-1" aria-describedby="hint" readonly spellcheck="false"
         autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
       <p id="hint" class="note">기록을 시작한 뒤 입력하세요. 화면의 글자는 기록이 끝나면 지워지며, 파일이나 서버 전송에 포함되지 않습니다.</p>
+      <div id="monitor" class="monitor" hidden>
+        <p>사용 중인 마이크 <strong id="track-label"></strong></p>
+        <p>입력 피크 <span id="level">−∞ dBFS</span></p>
+        <canvas id="waveform" width="480" height="72" aria-label="마이크 입력 파형"></canvas>
+        <p id="no-signal" class="warning" role="status" hidden>마이크 신호가 없습니다. 입력 장치와 음소거를 확인하세요.</p>
+      </div>
       <div class="actions">
         <button id="start" type="button">마이크 녹음 시작</button>
         <button id="timing" type="button" aria-describedby="external-hint">시점만 기록</button>
@@ -38,7 +57,9 @@
       <div id="downloads" class="actions downloads" hidden>
         <a id="wav" download="capture.wav">WAV 다운로드</a>
         <a id="json" download="capture.json">JSON 다운로드</a>
+        <button id="rerecord" type="button" hidden>마이크로 다시 녹음</button>
       </div>
+      <audio id="playback" controls preload="metadata" aria-label="녹음 재생" hidden></audio>
       <p id="save-status" class="note" role="status"></p>
       <button id="retry" type="button" hidden>서버 저장 재시도</button>
     </section>
