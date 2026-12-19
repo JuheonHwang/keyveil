@@ -13,6 +13,7 @@ import tempfile
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import BoundedSemaphore
 from urllib.parse import urlsplit
 
 RECORDER = Path(__file__).resolve().parent.parent / "recorder"
@@ -23,6 +24,10 @@ MAX_BASE64_BYTES = 4 * ((MAX_WAV_BYTES + 2) // 3)
 MAX_TRUTH_BYTES = 256 * 1024
 MAX_REQUEST_BYTES = MAX_BASE64_BYTES + MAX_TRUTH_BYTES
 MAX_EVENTS = 10_000
+MAX_CONCURRENT_ANALYSES = 1
+TRUTH_FIELDS = {"version", "duration_s", "events_s"}
+SESSION_FIELDS = {"releases_s", "scenario"}
+SCENARIOS = frozenset("ABCDEF")
 
 WAV_HEADER = struct.Struct("<4sI4s4sIHHIIHH4sI")
 CSP = (
@@ -75,7 +80,27 @@ def _unique_object(pairs):
 
 
 def _number(value):
-    return type(value) in (int, float) and math.isfinite(value)
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _validate_times(events, duration):
+    if type(events) is not list or len(events) > MAX_EVENTS:
+        raise ValueError("invalid event list")
+    previous = 0
+    for event in events:
+        if not _number(event) or not previous <= event < duration:
+            raise ValueError("expected sorted event times within the recording")
+        previous = event
+
+
+def _validate_session_fields(truth, duration):
+    scenario = truth["scenario"]
+    if type(scenario) is not str or scenario not in SCENARIOS:
+        raise ValueError("invalid scenario")
+    _validate_times(truth["releases_s"], duration)
 
 
 def _wav_duration(wav):
@@ -110,24 +135,22 @@ def _capture(body):
     wav = base64.b64decode(encoded, validate=True)
     duration = _wav_duration(wav)
     truth = payload["truth"]
-    if type(truth) is not dict or truth.keys() != {"version", "duration_s", "events_s"}:
+    if type(truth) is not dict or truth.keys() not in (TRUTH_FIELDS, TRUTH_FIELDS | SESSION_FIELDS):
         raise ValueError("invalid timing schema")
+    extended = "scenario" in truth
     version, declared, events = truth["version"], truth["duration_s"], truth["events_s"]
     if type(version) is not int or version != 1:
         raise ValueError("invalid timing version")
     if not _number(declared) or not 0 < declared <= MAX_SECONDS or abs(declared - duration) > 1e-9:
         raise ValueError("timing duration does not match WAV")
-    if type(events) is not list or len(events) > MAX_EVENTS:
-        raise ValueError("invalid event list")
-    previous = 0
-    for event in events:
-        if not _number(event) or not previous <= event < min(duration, declared):
-            raise ValueError("expected sorted event times within the recording")
-        previous = event
+    limit = min(duration, declared)
+    _validate_times(events, limit)
+    if extended:
+        _validate_session_fields(truth, limit)
     truth_bytes = (json.dumps(truth, allow_nan=False, separators=(",", ":")) + "\n").encode("ascii")
     if len(truth_bytes) > MAX_TRUTH_BYTES:
         raise ValueError("timing file too large")
-    return wav, truth_bytes
+    return wav, truth_bytes, extended
 
 
 def _store(output, wav, truth):
@@ -149,6 +172,24 @@ def _store(output, wav, truth):
     finally:
         if pending.exists():
             shutil.rmtree(pending)
+
+
+def _analyze(capture):
+    from .session import analyze_session
+
+    analysis = analyze_session(capture / "capture.wav", capture / "capture.json")
+    if not isinstance(analysis, dict):
+        raise ValueError("expected a session analysis")
+    data = (json.dumps(analysis, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
+    file = tempfile.NamedTemporaryFile(dir=capture, prefix=".analysis-", delete=False)
+    pending = Path(file.name)
+    try:
+        with file:
+            file.write(data)
+        pending.replace(capture / "analysis.json")
+    finally:
+        pending.unlink(missing_ok=True)
+    return analysis
 
 
 class CaptureHandler(BaseHTTPRequestHandler):
@@ -218,7 +259,7 @@ class CaptureHandler(BaseHTTPRequestHandler):
             body = self.rfile.read(count)
             if len(body) != count:
                 raise ValueError("truncated request")
-            wav, truth = _capture(body)
+            wav, truth, extended = _capture(body)
         except SilentWavError as error:
             self._json(422, error=str(error))
             return
@@ -233,7 +274,16 @@ class CaptureHandler(BaseHTTPRequestHandler):
         except OSError:
             self._json(500, error="could not store capture")
             return
-        self._json(201, id=capture_id)
+        if extended:
+            # The request already runs on a ThreadingHTTPServer worker.
+            with self.server.analysis_slots:
+                try:
+                    analysis = _analyze(self.server.output / capture_id)
+                except Exception:
+                    analysis = None
+            self._json(201, id=capture_id, analysis=analysis)
+        else:
+            self._json(201, id=capture_id)
 
 
 class CaptureServer(ThreadingHTTPServer):
@@ -242,6 +292,7 @@ class CaptureServer(ThreadingHTTPServer):
         if not self.origins:
             raise ValueError("at least one allowed origin is required")
         self.assets = _assets()
+        self.analysis_slots = BoundedSemaphore(MAX_CONCURRENT_ANALYSES)
         self.output = Path(output).resolve()
         self.output.mkdir(mode=0o700, parents=True, exist_ok=True)
         super().__init__(("127.0.0.1", port), CaptureHandler)

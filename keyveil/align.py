@@ -9,6 +9,10 @@ from tempfile import TemporaryDirectory
 import wave
 
 from .cli import ffmpeg
+from .serve import (
+    MAX_TRUTH_BYTES, SESSION_FIELDS, TRUTH_FIELDS, _unique_object,
+    _validate_session_fields, _validate_times,
+)
 
 
 def _finite_number(value, name):
@@ -21,29 +25,31 @@ def _finite_number(value, name):
     raise ValueError(f"{name} must be a finite number")
 
 
-def _load_events(path):
-    timing = json.loads(path.read_text(encoding="utf-8"))
+def _load_timing(path):
+    with path.open("rb") as file:
+        data = file.read(MAX_TRUTH_BYTES + 1)
+    if len(data) > MAX_TRUTH_BYTES:
+        raise ValueError("Timing JSON is too large")
+    timing = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
+    external_fields = TRUTH_FIELDS | {"source"}
     if (
         not isinstance(timing, dict)
-        or type(timing.get("version")) is not int
+        or timing.keys() not in (external_fields, external_fields | SESSION_FIELDS)
+        or type(timing["version"]) is not int
         or timing["version"] != 1
-        or timing.get("source") != "external"
+        or timing["source"] != "external"
     ):
-        raise ValueError('Timing JSON must have version 1 and source "external"')
+        raise ValueError('Expected version 1 external timing JSON with known fields')
 
-    duration = _finite_number(timing.get("duration_s"), "duration_s")
+    duration = _finite_number(timing["duration_s"], "duration_s")
     if duration <= 0:
         raise ValueError("duration_s must be positive")
-    raw_events = timing.get("events_s")
-    if not isinstance(raw_events, list) or not raw_events:
-        raise ValueError("events_s must be a nonempty list")
-
-    events = [_finite_number(event, "events_s entry") for event in raw_events]
-    if any(not 0 <= event < duration for event in events):
-        raise ValueError("events_s must be within the original capture duration")
-    if any(earlier > later for earlier, later in zip(events, events[1:])):
-        raise ValueError("events_s must be in nondecreasing order")
-    return events
+    _validate_times(timing["events_s"], duration)
+    if "scenario" in timing:
+        _validate_session_fields(timing, duration)
+    elif not timing["events_s"]:
+        raise ValueError("Legacy events_s must be a nonempty list")
+    return timing
 
 
 def align(recording, timing, first_ms, out):
@@ -52,7 +58,7 @@ def align(recording, timing, first_ms, out):
     first_ms = _finite_number(first_ms, "--first-ms")
     if first_ms < 0:
         raise ValueError("--first-ms must be nonnegative")
-    events = _load_events(timing)
+    labels = _load_timing(timing)
     if not recording.is_file():
         raise ValueError(f"Recording must be a local file: {recording}")
 
@@ -69,10 +75,17 @@ def align(recording, timing, first_ms, out):
             raise ValueError("Decoded recording has no audio samples")
 
         first_s = first_ms / 1000
-        aligned = [first_s + (event - events[0]) for event in events]
-        if any(not 0 <= event < duration for event in aligned):
-            raise ValueError("Aligned events must be within the decoded audio duration")
-        capture = {"version": 1, "duration_s": duration, "events_s": aligned}
+        if first_s >= duration:
+            raise ValueError("--first-ms must fall within the decoded audio duration")
+        events = labels["events_s"]
+        anchor = events[0] if events else 0
+        capture = {"version": 1, "duration_s": duration, "events_s": []}
+        if "scenario" in labels:
+            capture.update(scenario=labels["scenario"], releases_s=[])
+        for field in capture.keys() & {"events_s", "releases_s"}:
+            aligned = [first_s + (event - anchor) for event in labels[field]]
+            _validate_times(aligned, duration)
+            capture[field] = aligned
 
         out.mkdir(parents=True, exist_ok=False)
         try:
@@ -92,7 +105,8 @@ def main(argv=None):
     parser.add_argument("recording", type=Path, help="Local voice memo (M4A)")
     parser.add_argument("timing", type=Path, help="External timing JSON")
     parser.add_argument(
-        "--first-ms", type=float, required=True, help="First onset in the decoded audio, in ms"
+        "--first-ms", type=float, required=True,
+        help="Audio position of the first keydown, or of external time zero if events_s is empty, in ms",
     )
     parser.add_argument("--out", type=Path, required=True, help="New output directory")
     args = parser.parse_args(argv)

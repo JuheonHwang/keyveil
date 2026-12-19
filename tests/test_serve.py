@@ -5,7 +5,9 @@ import io
 import json
 import re
 import struct
+import sys
 import threading
+import types
 import wave
 
 import pytest
@@ -94,7 +96,9 @@ def test_complete_private_capture_and_no_readback(server, capsys):
     assert status == 201
     assert headers["Content-Type"] == "application/json; charset=utf-8"
     assert "Access-Control-Allow-Origin" not in headers
-    capture_id = json.loads(body)["id"]
+    result = json.loads(body)
+    assert result.keys() == {"id"}
+    capture_id = result["id"]
     assert re.fullmatch(r"[0-9a-f]{32}", capture_id)
     session = server.output / capture_id
     assert list(server.output.iterdir()) == [session]
@@ -108,6 +112,127 @@ def test_complete_private_capture_and_no_readback(server, capsys):
         assert request(server, "GET", f"/local-data/inbox/{capture_id}/{item.name}")[0] == 404
     assert request(server, "GET")[0] == 404
     assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(
+    "truth",
+    [
+        {"scenario": "A"},
+        {"releases_s": []},
+        {"releases_s": None, "scenario": "A"},
+        {"releases_s": [], "scenario": "AB"},
+        {"releases_s": [], "scenario": "a"},
+        {"releases_s": [], "scenario": ["A"]},
+        {"releases_s": [], "scenario": "G"},
+        {"releases_s": [], "scenario": "A", "keys": []},
+        {"releases_s": [], "scenario": "A", "source": "external"},
+        {"releases_s": [True], "scenario": "B"},
+        {"releases_s": [float("nan")], "scenario": "B"},
+        {"releases_s": [-0.01], "scenario": "C"},
+        {"releases_s": [0.1], "scenario": "D"},
+        {"releases_s": [0.05, 0.04], "scenario": "E"},
+        {"releases_s": [0] * (serve.MAX_EVENTS + 1), "scenario": "F"},
+        {"releases_s": [0.0123456789012345] * serve.MAX_EVENTS,
+         "events_s": [0.0123456789012345] * serve.MAX_EVENTS, "scenario": "B"},
+    ],
+)
+def test_rejects_invalid_session_truth(server, truth):
+    assert request(server, data=payload(**truth))[0] == 400
+    assert not list(server.output.iterdir())
+
+
+@pytest.mark.parametrize("failure", [None, "benchmark", "serialization", "publish"])
+def test_session_analysis_runs_after_storage(server, monkeypatch, failure):
+    data = payload(events_s=[], releases_s=[0.035, 0.035], scenario="F")
+    entry = {
+        "metrics": {"precision": 0.0, "recall": None, "f1": None,
+                    "median_abs_error_ms": None, "tp": 0, "fp": 1, "fn": 0},
+        "fp_s": [0.035], "fn_s": [], "release_s": [0.035],
+    }
+    analysis = {
+        "offset_ms": 0, "offset_reliable": False,
+        "detectors": dict.fromkeys(("baseline", "flux", "adaptive", "neural"), entry),
+    }
+    calls = []
+
+    def analyze(wav, truth):
+        calls.append((wav, truth, threading.current_thread(),
+                      wav.is_file(), json.loads(truth.read_bytes())))
+        if failure == "benchmark":
+            raise RuntimeError("synthetic benchmark failure")
+        if failure == "serialization":
+            return {"offset_ms": float("nan")}
+        return analysis
+
+    monkeypatch.setitem(sys.modules, "keyveil.session", types.SimpleNamespace(analyze_session=analyze))
+    if failure == "publish":
+        def fail_replace(self, target):
+            raise PermissionError("synthetic analysis write failure")
+
+        monkeypatch.setattr(type(server.output), "replace", fail_replace)
+
+    assert set(json.loads(request(server, data=payload())[2])) == {"id"}
+    assert calls == []
+    status, _, body = request(server, data=data)
+    assert status == 201
+    result = json.loads(body)
+    capture = server.output / result["id"]
+    assert len(calls) == 1
+    wav, truth, worker, wav_exists, stored_truth = calls[0]
+    assert (wav, truth) == (capture / "capture.wav", capture / "capture.json")
+    assert worker is not threading.current_thread()
+    assert wav_exists and stored_truth == data["truth"]
+    assert len(list(server.output.iterdir())) == 2
+
+    report = capture / "analysis.json"
+    if failure:
+        assert result == {"id": capture.name, "analysis": None}
+        assert set(capture.iterdir()) == {wav, truth}
+    else:
+        assert result == {"id": capture.name, "analysis": analysis}
+        assert json.loads(report.read_bytes()) == analysis
+        assert report.stat().st_mode & 0o777 == 0o600
+    for method in ("GET", "HEAD"):
+        assert request(server, method, f"/api/captures/{capture.name}/analysis.json")[0] == 404
+        assert request(server, method, f"/{capture.name}/analysis.json")[0] == 404
+
+
+def test_analysis_concurrency_is_bounded(server, monkeypatch):
+    first_entered = threading.Event()
+    second_entered = threading.Event()
+    second_stored = threading.Event()
+    finish_first = threading.Event()
+    store = serve._store
+
+    def store_capture(*args):
+        capture_id = store(*args)
+        if first_entered.is_set():
+            second_stored.set()
+        return capture_id
+
+    def analyze(wav, truth):
+        if json.loads(truth.read_bytes())["scenario"] == "A":
+            first_entered.set()
+            assert finish_first.wait(2)
+        else:
+            second_entered.set()
+        return {"offset_ms": 0}
+
+    monkeypatch.setattr(serve, "_store", store_capture)
+    monkeypatch.setitem(sys.modules, "keyveil.session", types.SimpleNamespace(analyze_session=analyze))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(request, server, data=payload(releases_s=[], scenario="A"))
+        try:
+            assert first_entered.wait(2)
+            second = pool.submit(request, server, data=payload(releases_s=[], scenario="B"))
+            assert second_stored.wait(2)
+            assert not second_entered.wait(0.05)
+        finally:
+            finish_first.set()
+        for upload in (first, second):
+            status, _, body = upload.result()
+            assert status == 201
+            assert json.loads(body)["analysis"] == {"offset_ms": 0}
 
 
 def test_silent_wav_rejected_without_storage(server):
