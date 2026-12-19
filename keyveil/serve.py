@@ -31,54 +31,13 @@ CSP = (
 )
 MARKER = "<!--KEYVEIL_SERVER-->"
 META = '<meta name="keyveil-server" content="enabled">'
-FINISH_CALL = "  offerDownloads(capture.truth, message ?? '녹음 완료', capture.wav);"
-UPLOAD_SCRIPT = """
-async function uploadCapture({ wav, truth }) {
-  if (!document.querySelector('meta[name="keyveil-server"][content="enabled"]')) return;
-  const download = elements.wav.href;
-  let status = '서버 저장 실패 · 다운로드로 보관할 수 있습니다.';
-  try {
-    const bytes = new Uint8Array(wav);
-    const chunks = [];
-    for (let offset = 0; offset < bytes.length; offset += 32768) {
-      chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 32768)));
-    }
-    const response = await fetch('/api/captures', {
-      method: 'POST',
-      mode: 'same-origin',
-      redirect: 'error',
-      headers: { 'Content-Type': 'application/json', 'X-KeyVeil': '1' },
-      body: JSON.stringify({ wav_base64: btoa(chunks.join('')), truth }),
-    });
-    if (response.status === 201) status = '서버에 녹음을 저장했습니다.';
-  } catch {
-    // The capture stays available through the recorder's download links.
-  }
-  if (elements.wav.href === download) elements.status.textContent += ` · ${status}`;
-}
-"""
 
 
 def _assets():
     page = (RECORDER / "index.html").read_text(encoding="utf-8")
-    if MARKER not in page:
-        page = page.replace("</head>", f"  {MARKER}\n</head>", 1)
-    page = page.replace(MARKER, META).replace("connect-src 'none'", "connect-src 'self'")
-    page = page.replace(
-        "</main>",
-        '<p class="note">이 서버에서는 마이크 녹음이 끝나면 WAV와 입력 시점이 '
-        '서버에 자동 저장됩니다. 시점만 기록한 결과는 브라우저에서 다운로드할 수 있습니다.</p>\n  </main>',
-        1,
-    ).replace(" 결과는 다운로드 전까지 이 페이지의 메모리에만 남습니다.", "")
-    script = (RECORDER / "recorder.mjs").read_text(encoding="utf-8")
-    if script.count(FINISH_CALL) != 1:
-        raise ValueError("recorder microphone completion hook has changed")
-    script = script.replace(FINISH_CALL, FINISH_CALL + "\n  void uploadCapture(capture);")
-    assets = {
-        "/": ("text/html", page.encode("utf-8")),
-        "/recorder.mjs": ("text/javascript", (script + UPLOAD_SCRIPT).encode("utf-8")),
-    }
+    assets = {"/": ("text/html", page.replace(MARKER, META).encode("utf-8"))}
     for name, mime in (
+        ("recorder.mjs", "text/javascript"),
         ("style.css", "text/css"),
         ("format.mjs", "text/javascript"),
         ("capture-worklet.mjs", "text/javascript"),

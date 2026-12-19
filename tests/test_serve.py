@@ -63,8 +63,9 @@ def request(server, method="POST", path="/api/captures", data=None, headers=None
 def test_recorder_assets_and_response_policy(server):
     status, headers, body = request(server, "GET", "/", headers={})
     assert status == 200
-    assert '<meta name="keyveil-server" content="enabled">' in body.decode()
-    assert "<!--KEYVEIL_SERVER-->" not in body.decode()
+    original = (serve.RECORDER / "index.html").read_text(encoding="utf-8")
+    assert original.count(serve.MARKER) == 1
+    assert body == original.replace(serve.MARKER, serve.META).encode("utf-8")
     assert "connect-src 'none'" not in body.decode()
     assert "connect-src 'self'" in headers["Content-Security-Policy"]
     assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
@@ -73,7 +74,9 @@ def test_recorder_assets_and_response_policy(server):
     assert headers["Cache-Control"] == "no-store"
     assert "Access-Control-Allow-Origin" not in headers
     for asset in ("recorder.mjs", "format.mjs", "capture-worklet.mjs", "style.css"):
-        assert request(server, "GET", "/" + asset)[0] == 200
+        status, _, body = request(server, "GET", "/" + asset)
+        assert status == 200
+        assert body == (serve.RECORDER / asset).read_bytes()
     for path in ("/recorder/", "/index.html", "/README.md", "/../pyproject.toml", "/%2e%2e/pyproject.toml"):
         assert request(server, "GET", path)[0] == 404
     status, headers, _ = request(server, "OPTIONS")
