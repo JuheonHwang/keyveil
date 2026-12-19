@@ -100,6 +100,22 @@ def test_cli_preserves_scenario_and_shifts_releases(
 
 
 @pytest.mark.parametrize(
+    "scenario", list("ABCDEFGHI"),
+)
+def test_external_scenarios_use_the_capture_schema(memo, tmp_path, scenario):
+    timing = write_timing(tmp_path / "timing.json", releases_s=[1.5], scenario=scenario)
+    out = tmp_path / "capture"
+    main([str(memo), str(timing), "--first-ms", "200", "--out", str(out)])
+    assert json.loads((out / "capture.json").read_text()) == {
+        "version": 1,
+        "duration_s": 3.0,
+        "events_s": pytest.approx([0.2, 0.45, 0.7]),
+        "releases_s": pytest.approx([1.2]),
+        "scenario": scenario,
+    }
+
+
+@pytest.mark.parametrize(
     "changes",
     [
         {"version": True},
@@ -117,6 +133,7 @@ def test_cli_preserves_scenario_and_shifts_releases(
         {"releases_s": []},
         {"scenario": "B", "releases_s": [], "text": "synthetic"},
         {"scenario": "AB", "releases_s": []},
+        {"scenario": "J", "releases_s": []},
         {"scenario": "B", "releases_s": [True]},
         {"scenario": "B", "releases_s": [float("inf")]},
         {"scenario": "B", "releases_s": [0.75, 0.5]},

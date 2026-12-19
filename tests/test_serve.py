@@ -24,9 +24,11 @@ REPORT_LOGIN = "listener@example.com"
 LOGIN_HEADER = "Tailscale-User-Login"
 REPORT_HTML = b"<!doctype html><style>body{color:red}</style><script>document.title='Report'</script>"
 BLIND_REPORT_HTML = REPORT_HTML.replace(b"'Report'", b"'Blind report'")
+AUDIT_REPORT_HTML = REPORT_HTML.replace(b"'Report'", b"'Audio quality audit'")
 REPORT_ROUTES = [
     pytest.param("report", "/report", "report", REPORT_HTML, id="report"),
     pytest.param("blind", "/blind", "blind_report", BLIND_REPORT_HTML, id="blind"),
+    pytest.param("audit", "/audit", "audit_report", AUDIT_REPORT_HTML, id="audit"),
 ]
 
 
@@ -51,14 +53,13 @@ def payload(wav=None, **truth):
 def server(tmp_path, request):
     options = {}
     mode = getattr(request, "param", None)
-    if mode in ("report", "both"):
-        report = tmp_path.resolve() / "fixture.html"
-        report.write_bytes(REPORT_HTML)
-        options.update(report=report, report_user=REPORT_LOGIN)
-    if mode in ("blind", "both"):
-        report = tmp_path.resolve() / "blind-fixture.html"
-        report.write_bytes(BLIND_REPORT_HTML)
-        options.update(blind_report=report, report_user=REPORT_LOGIN)
+    for case in REPORT_ROUTES:
+        name, _, attribute, html = case.values
+        if mode in (name, "all"):
+            report = tmp_path.resolve() / f"{name}-fixture.html"
+            report.write_bytes(html)
+            options[attribute] = report
+            options["report_user"] = REPORT_LOGIN
     with serve.CaptureServer(0, [ORIGIN, "https://second.example"], tmp_path / "inbox", **options) as server:
         worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         worker.start()
@@ -109,8 +110,9 @@ def test_recorder_assets_and_response_policy(server):
 
 def test_report_disabled_by_default(server):
     headers = {LOGIN_HEADER: REPORT_LOGIN}
-    for route in ("/report", "/blind"):
+    for route in ("/report", "/blind", "/audit"):
         assert request(server, "GET", route, headers=headers)[0] == 404
+        assert request(server, "HEAD", route, headers=headers)[0] == 404
         assert f'href="{route}"'.encode() not in request(server, "GET", "/", headers=headers)[2]
 
 
@@ -120,6 +122,7 @@ def test_report_disabled_by_default(server):
         (["--report", "fixture.html"], "--report and --report-user must be provided together"),
         (["--report-user", REPORT_LOGIN], "--report and --report-user must be provided together"),
         (["--blind-report", "fixture.html"], "--blind-report and --report-user must be provided together"),
+        (["--audit-report", "fixture.html"], "--audit-report and --report-user must be provided together"),
         (["--blind-report", "fixture.html", "--report-user", ""], "--report-user must be a single nonempty login"),
     ],
 )
@@ -130,16 +133,20 @@ def test_report_flags_required_together(flags, message, capsys):
     assert message in capsys.readouterr().err
 
 
-def test_cli_passes_both_report_paths(tmp_path, monkeypatch):
+def test_cli_passes_all_report_paths(tmp_path, monkeypatch):
     capture_server = MagicMock()
     monkeypatch.setattr(serve, "CaptureServer", capture_server)
-    report, blind_report, output = (tmp_path / name for name in ("report.html", "blind.html", "inbox"))
+    report, blind_report, audit_report, output = (
+        tmp_path / name for name in ("report.html", "blind.html", "audit.html", "inbox")
+    )
     serve.main([
         "--origin", ORIGIN, "--output", str(output), "--report", str(report),
-        "--blind-report", str(blind_report), "--report-user", REPORT_LOGIN,
+        "--blind-report", str(blind_report), "--audit-report", str(audit_report),
+        "--report-user", REPORT_LOGIN,
     ])
     capture_server.assert_called_once_with(
-        8766, [ORIGIN], output, report=report, blind_report=blind_report, report_user=REPORT_LOGIN,
+        8766, [ORIGIN], output, report=report, blind_report=blind_report,
+        audit_report=audit_report, report_user=REPORT_LOGIN,
     )
 
 
@@ -154,9 +161,9 @@ def test_report_identity_and_response_policy(server, route, attribute, html):
     root_status, root_headers, root_body = request(server, "GET", "/", headers=headers)
     assert root_status == 200
     assert link in root_body.split(b"<header>", 1)[1].split(b"</header>", 1)[0]
-    other = "/blind" if route == "/report" else "/report"
-    assert f'href="{other}"'.encode() not in root_body
-    assert request(server, "GET", other, headers=headers)[0] == 404
+    for other in {"/report", "/blind", "/audit"} - {route}:
+        assert f'href="{other}"'.encode() not in root_body
+        assert request(server, "GET", other, headers=headers)[0] == 404
     assert REPORT_LOGIN.encode() not in root_body
     assert getattr(server, attribute).name.encode() not in root_body
     assert root_headers["Content-Security-Policy"] == serve.CSP
@@ -181,7 +188,10 @@ def test_report_identity_and_response_policy(server, route, attribute, html):
     }
 
 
-@pytest.mark.parametrize(("server", "route"), [("report", "/report"), ("blind", "/blind")], indirect=["server"])
+@pytest.mark.parametrize(
+    ("server", "route"), [("report", "/report"), ("blind", "/blind"), ("audit", "/audit")],
+    indirect=["server"],
+)
 def test_report_duplicate_header_rejected(server, route):
     with closing(http.client.HTTPConnection(*server.server_address, timeout=3)) as connection:
         connection.putrequest("GET", route)
@@ -219,14 +229,16 @@ def test_report_rejects_other_targets_and_nonregular_files(server, route, attrib
     assert request(server, "GET", route, headers=headers)[0] == 404
 
 
-@pytest.mark.parametrize("server", ["both"], indirect=True)
+@pytest.mark.parametrize("server", ["all"], indirect=True)
 def test_reports_can_be_enabled_together(server):
     headers = {LOGIN_HEADER: REPORT_LOGIN}
     body = request(server, "GET", "/", headers=headers)[2]
     assert serve.REPORT_LINK in body
     assert serve.BLIND_REPORT_LINK in body
+    assert serve.AUDIT_REPORT_LINK in body
     assert request(server, "GET", "/report", headers=headers)[2] == REPORT_HTML
     assert request(server, "GET", "/blind", headers=headers)[2] == BLIND_REPORT_HTML
+    assert request(server, "GET", "/audit", headers=headers)[2] == AUDIT_REPORT_HTML
 
 
 @pytest.mark.parametrize("server", ["report"], indirect=True)
@@ -283,7 +295,7 @@ def test_complete_private_capture_and_no_readback(server, capsys):
         {"releases_s": [], "scenario": "AB"},
         {"releases_s": [], "scenario": "a"},
         {"releases_s": [], "scenario": ["A"]},
-        {"releases_s": [], "scenario": "G"},
+        {"releases_s": [], "scenario": "J"},
         {"releases_s": [], "scenario": "A", "keys": []},
         {"releases_s": [], "scenario": "A", "source": "external"},
         {"releases_s": [True], "scenario": "B"},
@@ -299,6 +311,19 @@ def test_complete_private_capture_and_no_readback(server, capsys):
 def test_rejects_invalid_session_truth(server, truth):
     assert request(server, data=payload(**truth))[0] == 400
     assert not list(server.output.iterdir())
+
+
+@pytest.mark.parametrize("scenario", list("ABCDEFGHI"))
+def test_upload_stores_and_analyzes_each_scenario(server, scenario):
+    data = payload(releases_s=[0.035], scenario=scenario)
+    status, _, body = request(server, data=data)
+    assert status == 201
+    result = json.loads(body)
+    capture = server.output / result["id"]
+    assert json.loads((capture / "capture.json").read_bytes()) == data["truth"]
+    metrics = result["analysis"]["detectors"]["baseline"]["metrics"]
+    assert metrics["tp"] + metrics["fn"] == len(data["truth"]["events_s"])
+    assert json.loads((capture / "analysis.json").read_bytes()) == result["analysis"]
 
 
 @pytest.mark.parametrize("failure", [None, "benchmark", "serialization", "publish"])

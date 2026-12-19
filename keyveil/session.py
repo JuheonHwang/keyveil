@@ -47,8 +47,8 @@ def _load_session_truth(path, audio_duration):
         releases = _clean_times(doc.get("releases_s", []), "releases_s", duration, 0)
     except ValueError:
         raise ValueError("invalid truth event times") from None
-    if "scenario" in doc and doc["scenario"] not in tuple("ABCDEF"):
-        raise ValueError("scenario must be A through F")
+    if "scenario" in doc and doc["scenario"] not in tuple("ABCDEFGHI"):
+        raise ValueError("scenario must be A through I")
     if any(a > b for a, b in zip(releases, releases[1:])):
         raise ValueError("release times must be sorted")
     return downs, releases

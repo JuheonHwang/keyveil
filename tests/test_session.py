@@ -102,11 +102,22 @@ def test_unreliable_offsets_fall_back_to_zero(capture, monkeypatch, downs, peaks
     {"releases_s": []},
     {"scenario": "B"},
     {"releases_s": [], "scenario": "AB"},
+    {"releases_s": [], "scenario": "J"},
     {"releases_s": [0.8, 0.3], "scenario": "B"},
 ])
 def test_extended_truth_validation(capture, fields):
     with pytest.raises(ValueError):
         session.analyze_session(*capture(DOWNS, **fields))
+
+
+@pytest.mark.parametrize("scenario", list("ABCDEFGHI"))
+def test_analyzes_each_scenario(capture, monkeypatch, scenario):
+    downs, releases = [0.3], [1.3]
+    mock_detections(monkeypatch, downs + releases)
+    result = session.analyze_session(*capture(downs, releases_s=releases, scenario=scenario))
+    baseline = result["detectors"]["baseline"]
+    assert baseline["metrics"]["tp"] == 1
+    assert baseline["release_s"] == releases
 
 
 def test_dense_component_keeps_cardinality_without_dense_assignment(capture, monkeypatch):

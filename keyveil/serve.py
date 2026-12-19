@@ -28,7 +28,7 @@ MAX_EVENTS = 10_000
 MAX_CONCURRENT_ANALYSES = 1
 TRUTH_FIELDS = {"version", "duration_s", "events_s"}
 SESSION_FIELDS = {"releases_s", "scenario"}
-SCENARIOS = frozenset("ABCDEF")
+SCENARIOS = frozenset("ABCDEFGHI")
 
 WAV_HEADER = struct.Struct("<4sI4s4sIHHIIHH4sI")
 CSP = (
@@ -41,6 +41,7 @@ REPORT_CSP = (
 )
 REPORT_LINK = b'<a href="/report">Listening report</a>'
 BLIND_REPORT_LINK = b'<a href="/blind">Blind listening report</a>'
+AUDIT_REPORT_LINK = b'<a href="/audit">Audio quality audit</a>'
 MARKER = "<!--KEYVEIL_SERVER-->"
 META = '<meta name="keyveil-server" content="enabled">'
 
@@ -248,6 +249,7 @@ class CaptureHandler(BaseHTTPRequestHandler):
         reports = {
             "/report": (self.server.report, REPORT_LINK),
             "/blind": (self.server.blind_report, BLIND_REPORT_LINK),
+            "/audit": (self.server.audit_report, AUDIT_REPORT_LINK),
         }
         if self.path in reports:
             report, _ = reports[self.path]
@@ -355,18 +357,21 @@ class CaptureHandler(BaseHTTPRequestHandler):
 
 
 class CaptureServer(ThreadingHTTPServer):
-    def __init__(self, port, origins, output, *, report=None, blind_report=None, report_user=None):
+    def __init__(self, port, origins, output, *, report=None, blind_report=None, audit_report=None, report_user=None):
+        if audit_report is not None and report_user is None:
+            raise ValueError("--audit-report and --report-user must be provided together")
         if blind_report is not None and report_user is None:
             raise ValueError("--blind-report and --report-user must be provided together")
-        if blind_report is None and (report is None) != (report_user is None):
+        if blind_report is None and audit_report is None and (report is None) != (report_user is None):
             raise ValueError(
                 "--report and --report-user must be provided together "
-                "(or use --blind-report with --report-user)"
+                "(or use --blind-report or --audit-report with --report-user)"
             )
         if report_user is not None and not re.fullmatch(r"[^\s,\x00-\x1f\x7f]+", report_user):
             raise ValueError("--report-user must be a single nonempty login")
         self.report = Path(report).absolute() if report is not None else None
         self.blind_report = Path(blind_report).absolute() if blind_report is not None else None
+        self.audit_report = Path(audit_report).absolute() if audit_report is not None else None
         self.report_user = report_user.casefold() if report_user is not None else None
         self.origins = dict(map(_origin, origins))
         if not self.origins:
@@ -389,6 +394,7 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, default=Path("local-data/inbox"))
     parser.add_argument("--report", type=Path, metavar="FILE", help="standalone listening report HTML")
     parser.add_argument("--blind-report", type=Path, metavar="FILE", help="standalone blind listening report HTML")
+    parser.add_argument("--audit-report", type=Path, metavar="FILE", help="standalone audio quality audit HTML")
     parser.add_argument("--report-user", metavar="LOGIN", help="allowed Tailscale Serve login")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
@@ -396,7 +402,8 @@ def main(argv=None):
     try:
         server = CaptureServer(
             args.port, args.origin, args.output,
-            report=args.report, blind_report=args.blind_report, report_user=args.report_user,
+            report=args.report, blind_report=args.blind_report, audit_report=args.audit_report,
+            report_user=args.report_user,
         )
     except (ValueError, OSError) as error:
         parser.error(str(error))

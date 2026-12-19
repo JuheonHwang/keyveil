@@ -12,7 +12,13 @@ python -m keyveil.serve --port 8766 --origin https://example.com:8766 --output l
 
 `POST /api/captures`는 일치하는 `Origin`과 `Host`, `Content-Type: application/json`, `X-KeyVeil: 1`을 요구합니다. 본문에는 `wav_base64`와 `truth`가 들어갑니다. WAV는 recorder가 생성하는 44바이트 헤더의 mono PCM16 형식이며, 샘플레이트 8–192 kHz와 최대 30초를 허용합니다.
 
-`truth`의 공통 필드는 `version: 1`, WAV와 일치하는 `duration_s`, 익명 keydown 시점 배열 `events_s`입니다. 신규 세션은 익명 keyup 시점 배열 `releases_s`와 `scenario`를 함께 보냅니다. 시나리오는 `A` 느린 타이핑, `B` 평상시 타이핑, `C` 빠른 타이핑, `D` 말하면서 타이핑, `E` 말소리만, `F` 마우스나 책상 등 기타 소음입니다. 두 배열은 녹음 길이 미만의 0초 이상 시각을 오름차순으로 담으며, 빈 배열과 중복 시각을 허용합니다. 추가 필드, 키 식별 정보, 입력 문자열, keydown과 keyup의 연결 정보는 허용하지 않습니다. WAV는 최대 11,520,044바이트, 타이밍 JSON은 최대 256 KiB, 배열은 각각 최대 10,000개입니다. 요청 본문 한도는 최대 WAV의 base64 크기와 256 KiB를 합한 값입니다.
+`truth`의 공통 필드는 `version: 1`, WAV와 일치하는 `duration_s`, 익명 keydown 시점 배열 `events_s`입니다. 신규 세션은 익명 keyup 시점 배열 `releases_s`와 `scenario`를 함께 보냅니다. 시나리오는 `A` 느린 타이핑, `B` 평상시 타이핑, `C` 빠른 타이핑, `D` 말하면서 타이핑, `E` 말소리만, `F` 마우스나 책상 등 기타 소음입니다. Phase 0.6 품질 감사에는 선택적으로 `G`, `H`, `I`를 추가할 수 있습니다.
+
+- `G` 같은 키를 약 1초간 누른 뒤 떼고 잠깐 쉬는 동작을 10회 반복
+- `H` 같은 키를 약하게, 보통 세기로, 강하게 순서대로 각 10회 입력
+- `I` 30초 동안 말하면서 타이핑
+
+두 배열은 녹음 길이 미만의 0초 이상 시각을 오름차순으로 담으며, 빈 배열과 중복 시각을 허용합니다. 추가 필드, 키 식별 정보, 입력 문자열, keydown과 keyup의 연결 정보는 허용하지 않습니다. WAV는 최대 11,520,044바이트, 타이밍 JSON은 최대 256 KiB, 배열은 각각 최대 10,000개입니다. 요청 본문 한도는 최대 WAV의 base64 크기와 256 KiB를 합한 값입니다. 업로드, 외부 타이밍 정렬, 세션 분석은 `A`–`I`를 지원합니다. `keyveil.experiment`의 입력은 `A`–`F`입니다.
 
 PCM 샘플이 전부 0인 녹음은 저장하지 않고 HTTP 422를 반환합니다. 신호가 약한 녹음은 통과할 수 있으므로 첫 녹음은 짧게 재생해 타건음이 들리는지 확인하세요.
 
@@ -48,3 +54,14 @@ python -m keyveil.serve --origin https://recorder.example.com \
 ```
 
 `/blind`에는 `/report`와 동일한 Tailscale Serve 로그인 검사, 파일 검사, 응답 헤더가 적용됩니다. 옵션을 켜고 로그인 검사를 통과하면 recorder 페이지에 **Blind listening report** 링크가 표시됩니다.
+
+## 오디오 품질 감사 리포트
+
+`keyveil.audit`의 출력 디렉터리를 `python -m keyveil.review06 NEW_DIR`에 전달해 standalone `index.html`을 생성합니다. `--audit-report FILE`을 지정하면 해당 HTML을 정확한 경로 `GET /audit`와 `HEAD /audit`에서 제공하며, 로그인 검사를 통과한 recorder 페이지에 **Audio quality audit** 링크가 표시됩니다.
+
+```sh
+python -m keyveil.serve --origin https://recorder.example.com \
+  --audit-report local-data/audit/index.html --report-user listener@example.com
+```
+
+`/audit`에는 `/blind`와 동일한 Tailscale Serve 로그인 검사, 파일 검사, 응답 헤더가 적용됩니다. 다른 리포트와 함께 켜면 동일한 `--report-user LOGIN`을 사용합니다.
