@@ -4,12 +4,23 @@ const limitSeconds = 30;
 const signalThreshold = 1 / 65536;
 const serverEnabled = Boolean(document.querySelector('meta[name="keyveil-server"][content="enabled"]'));
 const timingLimitMessage = '30초 제한으로 시점 기록 종료 · 휴대폰 녹음을 종료하세요.';
+const holdMs = 1000;
+const pauseMs = 500;
+const repetitions = 10;
+const strengthStages = ['약하게', '보통 세기로', '강하게'];
+const targetCounts = { G: repetitions, H: repetitions * strengthStages.length };
+const scenarioGuides = {
+  G: '글자 키 하나를 골라 약 1초 누른 뒤 떼고, 약 0.5초 쉬세요. 같은 키로 10회 반복하세요.',
+  H: '글자 키 하나를 골라 약하게 10회, 보통 세기로 10회, 강하게 10회 누르세요. 한 번씩 완전히 뗀 뒤 다시 누르고, 화면의 단계 안내를 따라가세요.',
+  I: '기록이 시작되면 평소 목소리로 말하면서 30초 동안 계속 타이핑하세요. 화면에 남은 시간이 표시됩니다.',
+};
 const elements = Object.fromEntries(
   ['start', 'timing', 'stop', 'discard', 'pad', 'status', 'counter', 'downloads', 'wav', 'json',
     'server-notice', 'save-status', 'retry', 'device', 'processing', 'refresh', 'device-status',
     'monitor', 'track-label', 'level', 'waveform', 'no-signal', 'playback', 'rerecord', 'scenario',
     'benchmark', 'benchmark-offset', 'detector', 'metrics', 'event-kind', 'event-time',
-    'previous-event', 'next-event', 'play-event', 'segment', 'segment-status']
+    'previous-event', 'next-event', 'play-event', 'segment', 'segment-status',
+    'scenario-guide', 'scenario-progress', 'scenario-warning', 'external-alignment']
     .map(id => [id, document.getElementById(id)]),
 );
 let session;
@@ -50,6 +61,73 @@ function updateControls() {
 
 function updateCount(downs, ups) {
   elements.counter.textContent = `누름 ${downs} · 뗌 ${ups}`;
+}
+
+function updateScenarioGuide() {
+  const guide = scenarioGuides[elements.scenario.value];
+  elements['scenario-guide'].textContent = guide ?? '';
+  elements['scenario-guide'].hidden = !guide;
+  elements['external-alignment'].textContent = guide
+    ? '첫 실험 키의 소리를 정렬 기준으로 사용하세요. 시작 전에 기준 키를 따로 누르지 마세요.'
+    : '타이핑 시나리오에서는 키 하나를 한 번 눌렀다 떼고 2초 뒤 타이핑하세요.';
+}
+
+function scenarioProgress(active, now) {
+  const downs = active.events.length;
+  const ups = active.releases.length;
+  const completed = Math.min(downs, ups);
+  if (active.scenario === 'I') {
+    const remaining = Math.max(0, Math.ceil(limitSeconds - (now - active.guideStartedAt) / 1000));
+    return `남은 시간 ${remaining}초 · 말하면서 계속 타이핑하세요.`;
+  }
+  const target = targetCounts[active.scenario];
+  if (downs > target || ups > target) return `목표 ${target}회를 초과했습니다. 기록을 종료하고 횟수를 확인하세요.`;
+  if (active.scenario === 'H') {
+    const stage = Math.floor(completed / repetitions);
+    if (completed === target) return `${target}회 완료 · 기록을 종료하세요.`;
+    return `${strengthStages[stage]} 누르기 · ${completed % repetitions} / ${repetitions}회`;
+  }
+  if (completed === target) return `${target}회 완료 · 기록을 종료하세요.`;
+  if (downs === 0 && ups === 0) return '0 / 10회 완료 · 첫 키를 누르세요.';
+  const prefix = `${completed} / ${repetitions}회 완료 · `;
+  if (downs > ups) {
+    return prefix + (now - active.lastDownAt < holdMs ? '약 1초간 누른 상태를 유지하세요.' : '이제 키를 떼세요.');
+  }
+  return prefix + (now - active.lastUpAt < pauseMs ? '잠깐 쉬세요.' : '같은 키를 다시 누르세요.');
+}
+
+function updateScenarioProgress(active) {
+  if (active.guideStartedAt === undefined || active.stopping) return;
+  const progress = elements['scenario-progress'];
+  const message = scenarioProgress(active, performance.now());
+  if (progress.textContent !== message) progress.textContent = message;
+}
+
+function startScenarioProgress(active) {
+  if (!scenarioGuides[active.scenario]) return;
+  active.guideStartedAt = active.startedAt ?? performance.now();
+  active.lastDownAt = active.lastUpAt = -Infinity;
+  const progress = elements['scenario-progress'];
+  progress.setAttribute('aria-live', active.scenario === 'I' ? 'off' : 'polite');
+  updateScenarioProgress(active);
+  progress.hidden = false;
+  if (active.scenario !== 'H') {
+    active.guideTimer = setInterval(() => updateScenarioProgress(active), 100);
+  }
+}
+
+function showScenarioWarning(truth) {
+  const { scenario, events_s: events, releases_s: releases } = truth;
+  const target = targetCounts[scenario];
+  const warning = elements['scenario-warning'];
+  let message = '';
+  if (target && (events.length !== target || releases.length !== target)) {
+    message = `${scenario} 시나리오는 누름과 뗌이 각각 ${target}회 필요합니다. 기록된 횟수를 확인하고 다시 시도하세요.`;
+  } else if (scenario === 'I' && (!events.length || events.length !== releases.length)) {
+    message = '타이핑 기록이 없거나 누름과 뗌 횟수가 다릅니다. 횟수를 확인하세요.';
+  }
+  warning.textContent = message;
+  warning.hidden = !warning.textContent;
 }
 
 function display(message, downs = 0, ups = 0) {
@@ -288,6 +366,8 @@ function release(active) {
   clearTimeout(active.timeout);
   clearTimeout(active.flushTimeout);
   clearInterval(active.monitorTimer);
+  clearInterval(active.guideTimer);
+  elements['scenario-progress'].hidden = true;
   elements.monitor.hidden = true;
   elements['track-label'].textContent = '';
   active.stream?.getTracks().forEach(track => track.stop());
@@ -315,6 +395,7 @@ function offerDownloads(truth, message, wav) {
   elements.json.href = URL.createObjectURL(new Blob([JSON.stringify(truth, null, 2) + '\n'], { type: 'application/json' }));
   urls.push(elements.json.href);
   display(message, truth.events_s.length, truth.releases_s.length);
+  showScenarioWarning(truth);
 }
 
 function finish(active, message) {
@@ -355,6 +436,7 @@ function stop(message) {
   if (!active || active.stopping) return;
   active.stopping = true;
   clearPreview();
+  elements['scenario-progress'].hidden = true;
   if (active.startedAt !== undefined) {
     finish(active, message);
     return;
@@ -395,6 +477,7 @@ function discard() {
   elements.retry.hidden = true;
   elements.rerecord.hidden = true;
   elements['save-status'].textContent = '';
+  elements['scenario-warning'].hidden = true;
   elements.wav.removeAttribute('href');
   elements.json.removeAttribute('href');
   display('기록이 폐기되었습니다.');
@@ -426,6 +509,7 @@ elements.timing.addEventListener('click', () => {
   elements.pad.readOnly = false;
   session.timeout = setTimeout(() => stop(timingLimitMessage), limitSeconds * 1000);
   display('시점 기록 중');
+  startScenarioProgress(session);
 });
 
 async function startRecording() {
@@ -521,6 +605,7 @@ async function startRecording() {
     active.timeout = setTimeout(() => stop('시간 제한으로 녹음 종료'), limitSeconds * 1000);
     elements.pad.readOnly = false;
     display('녹음 중');
+    startScenarioProgress(active);
   } catch {
     if (active && session !== active) return;
     if (active) release(active);
@@ -541,15 +626,22 @@ function recordTiming(event) {
       return;
     }
     const elapsed = (Math.min(event.timeStamp, now) - startedAt) / 1000;
-    if (elapsed >= 0) times.push(elapsed);
+    if (elapsed < 0) return;
+    times.push(elapsed);
   } else {
     times.push(eventFrame(event.timeStamp, now, context.currentTime, context.sampleRate));
   }
+  if (active.scenario === 'G') {
+    const lastEvent = event.type === 'keydown' ? 'lastDownAt' : 'lastUpAt';
+    active[lastEvent] = Math.min(event.timeStamp, now);
+  }
   updateCount(events.length, releases.length);
+  updateScenarioProgress(active);
 }
 
 elements.pad.addEventListener('keydown', recordTiming);
 elements.pad.addEventListener('keyup', recordTiming);
+elements.scenario.addEventListener('change', updateScenarioGuide);
 elements.detector.addEventListener('change', updateDetector);
 elements['event-kind'].addEventListener('change', updateEventKind);
 elements['previous-event'].addEventListener('click', () => {
@@ -585,4 +677,5 @@ window.addEventListener('pagehide', () => {
 });
 media?.addEventListener('devicechange', () => void listDevices().catch(() => {}));
 void listDevices().catch(() => {});
+updateScenarioGuide();
 updateControls();
