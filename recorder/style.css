@@ -57,3 +57,13 @@ button:disabled { opacity: .46; cursor: default; }
 .server-notice { margin: 0 0 1rem; padding: .75rem 1rem; border: 1px solid #7be9ce; border-radius: .65rem; background: #152e33; }
 #save-status:empty { margin: 0; }
 .note { margin: 1rem .2rem; font-size: .9rem; }
+.mic-settings { display: flex; flex-wrap: wrap; align-items: end; gap: .6rem; margin-bottom: .8rem; }
+.mic-settings label { flex: 1 1 12rem; min-width: 0; }
+.mic-settings select { display: block; width: 100%; font: inherit; color: inherit; background: #101923; border: 1px solid #637991; border-radius: .5rem; padding: .4rem; }
+#device-status:empty { display: none; }
+.monitor { margin-top: .8rem; }
+.monitor p { margin: .25rem 0; overflow-wrap: anywhere; }
+#level { font-variant-numeric: tabular-nums; }
+#waveform { display: block; width: 100%; height: 4.5rem; background: #101923; border-radius: .5rem; }
+.warning { color: #ffd08a; }
+#playback { width: 100%; margin-top: .8rem; }

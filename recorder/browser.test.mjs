@@ -64,7 +64,7 @@ async function connect(url) {
   };
 }
 
-async function openRecorder(t, { serverMode = false, onCapture } = {}) {
+async function openRecorder(t, { serverMode = false, onCapture, silent = false } = {}) {
   const profile = await mkdtemp(join(tmpdir(), 'keyveil-chrome-'));
   const server = createServer(async (request, response) => {
     if (request.url === '/api/captures' && onCapture) {
@@ -111,24 +111,36 @@ async function openRecorder(t, { serverMode = false, onCapture } = {}) {
   const cdp = await connect(tabs.find(tab => tab.type === 'page').webSocketDebuggerUrl);
   t.after(() => cdp.close());
 
-  const evaluate = async expression => {
-    const result = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+  const evaluate = async (expression, userGesture = false) => {
+    const result = await cdp.send('Runtime.evaluate', { expression, userGesture, returnByValue: true, awaitPromise: true });
     assert.ok(!result.exceptionDetails, result.exceptionDetails?.exception?.description);
     return result.result.value;
   };
   await cdp.send('Page.enable');
   await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `
     window.micCalls = 0;
+    window.micConstraints = [];
     window.tracks = [];
-    navigator.mediaDevices.getUserMedia = async () => {
+    window.silentMic = ${silent};
+    navigator.mediaDevices.enumerateDevices = async () => [
+      { kind: 'audioinput', deviceId: 'default', label: 'Fake default' },
+      { kind: 'audioinput', deviceId: 'mic-a', label: 'Fake microphone A' },
+      { kind: 'audioinput', deviceId: 'mic-b', label: 'Fake microphone B' },
+      { kind: 'audiooutput', deviceId: 'speaker', label: 'Fake speaker' },
+    ];
+    navigator.mediaDevices.getUserMedia = async constraints => {
       window.micCalls++;
+      window.micConstraints.push(constraints);
       const context = new AudioContext();
       await context.resume();
       const tone = context.createOscillator();
+      const gain = context.createGain();
+      gain.gain.value = window.silentMic ? 0 : 0.1;
       const output = context.createMediaStreamDestination();
-      tone.connect(output);
+      tone.connect(gain).connect(output);
       tone.start();
       const [track] = output.stream.getAudioTracks();
+      Object.defineProperty(track, 'label', { value: 'Actual fake input' });
       const stop = track.stop.bind(track);
       track.stop = () => {
         stop();
@@ -141,7 +153,7 @@ async function openRecorder(t, { serverMode = false, onCapture } = {}) {
   await cdp.send('Page.navigate', { url: `http://127.0.0.1:${server.address().port}/` });
   await until(() => evaluate('document.readyState === "complete" && !!document.querySelector("#start")'), 'page load');
   const text = id => evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
-  const click = id => evaluate(`document.getElementById(${JSON.stringify(id)}).click()`);
+  const click = id => evaluate(`document.getElementById(${JSON.stringify(id)}).click()`, true);
   const press = async (key, options = {}) => {
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, ...options });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key });
@@ -255,9 +267,9 @@ test('Chrome saves only finished microphone captures and retries with the same d
   await evaluate(`
     const getUserMedia = navigator.mediaDevices.getUserMedia;
     const permission = new Promise(resolve => { window.allowMic = resolve; });
-    navigator.mediaDevices.getUserMedia = async () => {
+    navigator.mediaDevices.getUserMedia = async constraints => {
       await permission;
-      return getUserMedia();
+      return getUserMedia(constraints);
     };
   `);
   await click('start');
@@ -313,6 +325,78 @@ test('Chrome saves only finished microphone captures and retries with the same d
   assert.equal(await evaluate('document.querySelector("#retry").hidden && !document.querySelector("#discard").disabled'), true);
   assert.equal(await evaluate('window.dispatchEvent(new Event("beforeunload", { cancelable: true }))'), true);
   assert.equal(requests.length, 2);
+});
+
+test('Chrome blocks silent WAV upload and records again from a different input', { timeout: 45000 }, async t => {
+  const requests = [];
+  const { cdp, click, evaluate, press, profile, text, insert, assertCleared } = await openRecorder(t, {
+    serverMode: true,
+    silent: true,
+    onCapture: request => {
+      requests.push(request);
+      request.response.writeHead(201, { 'Content-Type': 'application/json' }).end('{"id":"audible"}');
+    },
+  });
+  assert.equal(await evaluate('micCalls'), 0);
+  await press('a');
+  await click('refresh');
+  await until(async () => /새로고침했습니다/.test(await text('device-status')), 'microphone refresh');
+  assert.deepEqual(await evaluate('tracks.map(track => track.readyState)'), ['ended']);
+  assert.deepEqual(await evaluate('Array.from(document.querySelector("#device").options, option => option.value)'),
+    ['', 'mic-a', 'mic-b']);
+
+  await evaluate('document.querySelector("#device").value = "mic-a"; document.querySelector("#processing").value = "raw"');
+  await click('start');
+  await until(async () => (await text('status')) === '녹음 중', 'silent fake microphone');
+  assert.equal(await text('track-label'), 'Actual fake input');
+  await until(() => evaluate('!document.querySelector("#no-signal").hidden'), 'one second without signal');
+  assert.equal(await text('level'), '−∞ dBFS');
+  await insert(previewText);
+  await click('stop');
+  await assertCleared();
+  await until(async () => /무음 녹음/.test(await text('status')), 'silent WAV rejection');
+  assert.equal(await evaluate('document.querySelector("#retry").hidden'), true);
+  assert.equal(await evaluate('document.querySelector("#rerecord").disabled'), false);
+  await until(() => evaluate('document.querySelector("#playback").readyState >= 2'), 'blob audio playback');
+  await evaluate('document.querySelector("#playback").play()', true);
+  await until(() => evaluate('document.querySelector("#playback").currentTime > 0'), 'audio playback progress');
+  await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: profile });
+  await click('wav');
+  await click('json');
+  const wav = await download(profile, 'capture.wav');
+  assert.ok(wav.subarray(44).every(byte => byte === 0));
+  const silentTruth = JSON.parse(await download(profile, 'capture.json'));
+  assert.ok(silentTruth.duration_s >= 1);
+  assert.deepEqual(requests, []);
+
+  const previousUrl = await evaluate('document.querySelector("#playback").src');
+  await evaluate('silentMic = false; document.querySelector("#device").value = "mic-b"; document.querySelector("#processing").value = "default"');
+  await click('rerecord');
+  await until(async () => (await text('status')) === '녹음 중', 'audible fake microphone');
+  await until(async () => /^-\d+\.\d dBFS$/.test(await text('level')), 'PCM level');
+  assert.equal(await evaluate(`(() => {
+    const canvas = document.querySelector('#waveform');
+    return canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data.some(byte => byte !== 0);
+  })()`), true);
+  assert.equal(await evaluate('document.querySelector("#no-signal").hidden'), true);
+  await evaluate('Object.defineProperty(tracks.at(-1), "muted", { value: true, configurable: true }); tracks.at(-1).dispatchEvent(new Event("mute"))');
+  assert.equal(await evaluate('document.querySelector("#no-signal").hidden'), false);
+  await evaluate('delete tracks.at(-1).muted; tracks.at(-1).dispatchEvent(new Event("unmute"))');
+  await until(() => evaluate('document.querySelector("#no-signal").hidden'), 'unmuted signal');
+  await click('stop');
+  await until(async () => /저장 완료 · ID audible/.test(await text('save-status')), 'audible WAV upload');
+  assert.deepEqual(await evaluate('micConstraints'), [
+    { audio: true, video: false },
+    { audio: { deviceId: { exact: 'mic-a' }, echoCancellation: false, noiseSuppression: false, autoGainControl: false }, video: false },
+    { audio: { deviceId: { exact: 'mic-b' } }, video: false },
+  ]);
+  assert.deepEqual(await evaluate('tracks.map(track => track.readyState)'), ['ended', 'ended', 'ended']);
+  assert.notEqual(await evaluate('document.querySelector("#playback").src'), previousUrl);
+  assert.equal(requests.length, 1);
+  const { wav_base64, truth, ...extra } = JSON.parse(requests[0].body);
+  assert.deepEqual(extra, {});
+  assert.deepEqual(Object.keys(truth).sort(), ['duration_s', 'events_s', 'version']);
+  assert.ok(Buffer.from(wav_base64, 'base64').subarray(44).some(byte => byte !== 0));
 });
 
 test('Chrome explains microphone failures and exports timing without audio APIs', { timeout: 45000 }, async t => {
