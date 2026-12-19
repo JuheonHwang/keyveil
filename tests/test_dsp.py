@@ -87,13 +87,26 @@ def test_click_near_block_boundary_is_counted_once():
     assert abs(result[10 * SR - 1, 0]) < 0.2
 
 
+@pytest.mark.parametrize("amplitude, phase", [(0.125, 0), (0.95, 0.4)])
+def test_sustained_tone_is_unchanged_at_recording_edges(amplitude, phase):
+    sr = 44_100
+    time = np.arange(32 * sr) / sr
+    audio = (amplitude * np.sin(2 * np.pi * 400 * time + phase)).astype(np.float32)[:, None]
+    output, count = process(audio, sr)
+    assert count == 0
+    np.testing.assert_array_equal(output, audio)
+
+
 @pytest.mark.parametrize("frame", [0, -1])
-def test_click_at_recording_edge_is_replaced(frame):
-    audio = np.zeros((SR // 10, 1), dtype=np.float32)
-    audio[frame, 0] = 0.7
+@pytest.mark.parametrize("amplitude", [0, 0.125])
+def test_click_at_recording_edge_is_replaced(frame, amplitude):
+    time = np.arange(SR // 10) / SR
+    background = (amplitude * np.sin(2 * np.pi * 400 * time)).astype(np.float32)
+    audio = background[:, None].copy()
+    audio[frame, 0] += 0.7
     replaced, count = process(audio, SR)
     assert count == 1
-    assert abs(replaced[frame, 0]) < 0.2
+    assert abs(replaced[frame, 0] - background[frame]) < 0.2
 
 
 def test_outputs_stay_normalized_when_adding_taps():

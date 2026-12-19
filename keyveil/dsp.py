@@ -5,6 +5,32 @@ from scipy.ndimage import maximum_filter1d, uniform_filter1d
 from scipy.signal import butter, find_peaks, sosfiltfilt
 
 
+def _detection_band(audio, highpass, sr):
+    if len(audio) < 6:
+        return sosfiltfilt(highpass, audio, axis=0, padtype="even", padlen=len(audio) - 1)
+
+    padding = max(9, round(0.001 * sr))
+    distance = np.arange(padding, 0, -1)[:, None]
+    interior = np.arange(1, 6)[:, None]
+
+    def extend(edge):
+        # Continue the local slope to avoid a cusp from even reflection.
+        samples = edge[1:]
+        steps = np.diff(samples, axis=0)
+        slope = np.median(steps, axis=0)
+        boundary = np.median(samples - interior * slope, axis=0)
+        # Allow for curvature in the fit, but leave an outlying endpoint
+        # out of the extension so its transient survives filtering.
+        curvature = np.median(np.abs(np.diff(steps, axis=0)), axis=0)
+        smooth = np.abs(edge[0] - boundary) <= 10 * curvature
+        slope = np.where(smooth, edge[1] - edge[0], slope)
+        boundary = np.where(smooth, edge[0], boundary)
+        return boundary - distance * slope
+
+    padded = np.concatenate((extend(audio[:6]), audio, extend(audio[:-7:-1])[::-1]))
+    return sosfiltfilt(highpass, padded, axis=0, padtype=None)[padding:-padding]
+
+
 def _event_frames(audio, sr):
     highpass = butter(2, min(1800, sr / 4), "highpass", fs=sr, output="sos")
     block_size = 10 * sr
@@ -16,10 +42,7 @@ def _event_frames(audio, sr):
         end = min(start + block_size, len(audio))
         left = max(0, start - context)
         right = min(len(audio), end + context)
-        band = sosfiltfilt(
-            highpass, audio[left:right], axis=0, padtype="even",
-            padlen=min(9, right - left - 1),
-        )
+        band = _detection_band(audio[left:right], highpass, sr)
         magnitude = np.max(np.abs(band), axis=1)
         radius = round(0.0004 * sr)
         envelope = maximum_filter1d(magnitude, size=2 * radius + 1)
