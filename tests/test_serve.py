@@ -21,7 +21,7 @@ def make_wav(frames=800, rate=8_000, channels=1, width=2):
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as wav:
         wav.setparams((channels, width, rate, 0, "NONE", "not compressed"))
-        wav.writeframes(bytes(frames * channels * width))
+        wav.writeframes(b'\x01' + bytes(frames * channels * width - 1))
     return buffer.getvalue()
 
 
@@ -68,6 +68,7 @@ def test_recorder_assets_and_response_policy(server):
     assert body == original.replace(serve.MARKER, serve.META).encode("utf-8")
     assert "connect-src 'none'" not in body.decode()
     assert "connect-src 'self'" in headers["Content-Security-Policy"]
+    assert "media-src blob:" in headers["Content-Security-Policy"]
     assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
     assert headers["X-Frame-Options"] == "DENY"
     assert headers["X-Content-Type-Options"] == "nosniff"
@@ -107,6 +108,19 @@ def test_complete_private_capture_and_no_readback(server, capsys):
         assert request(server, "GET", f"/local-data/inbox/{capture_id}/{item.name}")[0] == 404
     assert request(server, "GET")[0] == 404
     assert capsys.readouterr() == ("", "")
+
+
+def test_silent_wav_rejected_without_storage(server):
+    wav = make_wav()[:serve.WAV_HEADER.size] + bytes(1600)
+    status, _, body = request(server, data=payload(wav))
+    assert status == 422
+    assert "zero PCM samples" in json.loads(body)["error"]
+    assert not list(server.output.iterdir())
+
+
+def test_low_nonzero_pcm_accepted(server):
+    wav = make_wav()[:serve.WAV_HEADER.size] + bytes(1598) + b'\x01\x00'
+    assert request(server, data=payload(wav))[0] == 201
 
 
 @pytest.mark.parametrize(

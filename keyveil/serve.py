@@ -27,10 +27,14 @@ MAX_EVENTS = 10_000
 WAV_HEADER = struct.Struct("<4sI4s4sIHHIIHH4sI")
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; "
-    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    "connect-src 'self'; media-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
 MARKER = "<!--KEYVEIL_SERVER-->"
 META = '<meta name="keyveil-server" content="enabled">'
+
+
+class SilentWavError(ValueError):
+    pass
 
 
 def _assets():
@@ -91,6 +95,8 @@ def _wav_duration(wav):
         or size > MAX_SECONDS * rate * 2
     ):
         raise ValueError("expected recorder-format mono PCM16 WAV up to 30 seconds")
+    if not any(memoryview(wav)[WAV_HEADER.size:]):
+        raise SilentWavError("WAV contains only zero PCM samples")
     return size / (rate * 2)
 
 
@@ -213,6 +219,9 @@ class CaptureHandler(BaseHTTPRequestHandler):
             if len(body) != count:
                 raise ValueError("truncated request")
             wav, truth = _capture(body)
+        except SilentWavError as error:
+            self._json(422, error=str(error))
+            return
         except (ValueError, OverflowError, RecursionError):
             self._json(400, error="invalid capture")
             return
