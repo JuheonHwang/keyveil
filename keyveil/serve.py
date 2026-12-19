@@ -40,6 +40,7 @@ REPORT_CSP = (
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
 REPORT_LINK = b'<a href="/report">Listening report</a>'
+BLIND_REPORT_LINK = b'<a href="/blind">Blind listening report</a>'
 MARKER = "<!--KEYVEIL_SERVER-->"
 META = '<meta name="keyveil-server" content="enabled">'
 
@@ -244,10 +245,15 @@ class CaptureHandler(BaseHTTPRequestHandler):
         self._json(code, error="request rejected")
 
     def do_GET(self):
-        if self.path == "/report":
+        reports = {
+            "/report": (self.server.report, REPORT_LINK),
+            "/blind": (self.server.blind_report, BLIND_REPORT_LINK),
+        }
+        if self.path in reports:
+            report, _ = reports[self.path]
             # BaseHTTPRequestHandler normalizes leading double slashes in self.path.
-            if self.requestline.split()[1] == "/report" and self._report_authorized():
-                self._serve_report()
+            if report is not None and self.requestline.split()[1] == self.path and self._report_authorized():
+                self._serve_report(report)
             else:
                 self._json(404, error="not found")
             return
@@ -257,7 +263,8 @@ class CaptureHandler(BaseHTTPRequestHandler):
         else:
             mime, content = asset
             if self.path == "/" and self._report_authorized():
-                content = content.replace(b"</header>", REPORT_LINK + b"\n    </header>", 1)
+                links = b"\n    ".join(link for report, link in reports.values() if report is not None)
+                content = content.replace(b"</header>", links + b"\n    </header>", 1)
             self._respond(200, mime, content)
 
     do_HEAD = do_GET
@@ -270,9 +277,9 @@ class CaptureHandler(BaseHTTPRequestHandler):
         login = self._single_header("Tailscale-User-Login")
         return login is not None and login.casefold() == self.server.report_user
 
-    def _serve_report(self):
+    def _serve_report(self, report):
         try:
-            fd = _open_report(self.server.report)
+            fd = _open_report(report)
         except OSError:
             self._json(404, error="not found")
             return
@@ -348,12 +355,18 @@ class CaptureHandler(BaseHTTPRequestHandler):
 
 
 class CaptureServer(ThreadingHTTPServer):
-    def __init__(self, port, origins, output, *, report=None, report_user=None):
-        if (report is None) != (report_user is None):
-            raise ValueError("--report and --report-user must be provided together")
+    def __init__(self, port, origins, output, *, report=None, blind_report=None, report_user=None):
+        if blind_report is not None and report_user is None:
+            raise ValueError("--blind-report and --report-user must be provided together")
+        if blind_report is None and (report is None) != (report_user is None):
+            raise ValueError(
+                "--report and --report-user must be provided together "
+                "(or use --blind-report with --report-user)"
+            )
         if report_user is not None and not re.fullmatch(r"[^\s,\x00-\x1f\x7f]+", report_user):
             raise ValueError("--report-user must be a single nonempty login")
         self.report = Path(report).absolute() if report is not None else None
+        self.blind_report = Path(blind_report).absolute() if blind_report is not None else None
         self.report_user = report_user.casefold() if report_user is not None else None
         self.origins = dict(map(_origin, origins))
         if not self.origins:
@@ -375,12 +388,16 @@ def main(argv=None):
     parser.add_argument("--origin", action="append", required=True, help="allowed browser origin, repeatable")
     parser.add_argument("--output", type=Path, default=Path("local-data/inbox"))
     parser.add_argument("--report", type=Path, metavar="FILE", help="standalone listening report HTML")
+    parser.add_argument("--blind-report", type=Path, metavar="FILE", help="standalone blind listening report HTML")
     parser.add_argument("--report-user", metavar="LOGIN", help="allowed Tailscale Serve login")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     try:
-        server = CaptureServer(args.port, args.origin, args.output, report=args.report, report_user=args.report_user)
+        server = CaptureServer(
+            args.port, args.origin, args.output,
+            report=args.report, blind_report=args.blind_report, report_user=args.report_user,
+        )
     except (ValueError, OSError) as error:
         parser.error(str(error))
     with server:

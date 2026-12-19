@@ -36,3 +36,15 @@ python -m keyveil.serve --origin https://recorder.example.com \
 리포트 모드에서는 신뢰하는 Tailscale Serve만 loopback 백엔드에 요청을 전달하도록 구성하세요. Serve는 클라이언트가 보낸 동일 이름의 헤더를 제거하고 요청자의 `Tailscale-User-Login`을 설정합니다. 로컬 프로세스나 포트 포워딩을 통해 백엔드에 직접 연결할 수 있으면 이 헤더를 직접 설정할 수 있으므로, 해당 포트를 Funnel이나 SSH 포워딩으로 공유하지 마세요. [Tailscale Serve 인증 헤더 문서](https://tailscale.com/docs/features/tailscale-serve#identity-headers)
 
 헤더가 정확히 하나이고 설정한 로그인과 대소문자를 무시하고 일치하면 recorder 페이지의 헤더에 **Listening report** 링크가 표시됩니다. 고정 경로 `GET /report`는 HTML을 스트리밍하고 `HEAD /report`는 같은 응답 헤더만 반환합니다. 권한이 없거나 설정한 파일을 열 수 없으면 HTTP 404를 반환합니다. 경로의 심볼릭 링크와 디렉터리 제공은 차단합니다. 리포트에는 캐시, 프레임 삽입, referrer 전송, 외부 리소스 및 네트워크 연결을 제한하는 응답 헤더를 적용하며, 리포트에 내장된 스크립트와 스타일은 허용합니다.
+
+## 블라인드 리스닝 리포트
+
+`--blind-report FILE`을 지정하면 별도의 standalone HTML을 `GET /blind`와 `HEAD /blind`에서 확인할 수 있습니다. `--report`와 독립적으로 켤 수 있으며, 두 옵션을 함께 쓰면 같은 `--report-user LOGIN`으로 두 리포트에 접근합니다.
+
+```sh
+python -m keyveil.serve --origin https://recorder.example.com \
+  --report local-data/listening.html --blind-report local-data/blind.html \
+  --report-user listener@example.com
+```
+
+`/blind`에는 `/report`와 동일한 Tailscale Serve 로그인 검사, 파일 검사, 응답 헤더가 적용됩니다. 옵션을 켜고 로그인 검사를 통과하면 recorder 페이지에 **Blind listening report** 링크가 표시됩니다.
