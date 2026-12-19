@@ -8,6 +8,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import struct
 import tempfile
 import uuid
@@ -34,6 +35,11 @@ CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; "
     "connect-src 'self'; media-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
+REPORT_CSP = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
+REPORT_LINK = b'<a href="/report">Listening report</a>'
 MARKER = "<!--KEYVEIL_SERVER-->"
 META = '<meta name="keyveil-server" content="enabled">'
 
@@ -192,6 +198,20 @@ def _analyze(capture):
     return analysis
 
 
+def _open_report(path):
+    # Open each component relative to its parent so a path swap cannot follow a symlink.
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(path.anchor, directory_flags)
+    try:
+        for name in path.parts[1:-1]:
+            child = os.open(name, directory_flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
 class CaptureHandler(BaseHTTPRequestHandler):
     def setup(self):
         self.request.settimeout(10)
@@ -200,17 +220,20 @@ class CaptureHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-    def _respond(self, status, mime, content):
+    def _response_headers(self, status, mime, length, csp=CSP, permissions="microphone=(self), camera=()"):
         self.send_response(status)
         self.send_header("Content-Type", f"{mime}; charset=utf-8")
-        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("Content-Security-Policy", csp)
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Permissions-Policy", "microphone=(self), camera=()")
+        self.send_header("Permissions-Policy", permissions)
         self.end_headers()
+
+    def _respond(self, status, mime, content):
+        self._response_headers(status, mime, len(content))
         if self.command != "HEAD":
             self.wfile.write(content)
 
@@ -221,17 +244,55 @@ class CaptureHandler(BaseHTTPRequestHandler):
         self._json(code, error="request rejected")
 
     def do_GET(self):
+        if self.path == "/report":
+            # BaseHTTPRequestHandler normalizes leading double slashes in self.path.
+            if self.requestline.split()[1] == "/report" and self._report_authorized():
+                self._serve_report()
+            else:
+                self._json(404, error="not found")
+            return
         asset = self.server.assets.get(self.path)
         if asset is None:
             self._json(404, error="not found")
         else:
-            self._respond(200, *asset)
+            mime, content = asset
+            if self.path == "/" and self._report_authorized():
+                content = content.replace(b"</header>", REPORT_LINK + b"\n    </header>", 1)
+            self._respond(200, mime, content)
 
     do_HEAD = do_GET
 
     def _single_header(self, name):
         values = self.headers.get_all(name, [])
         return values[0] if len(values) == 1 else None
+
+    def _report_authorized(self):
+        login = self._single_header("Tailscale-User-Login")
+        return login is not None and login.casefold() == self.server.report_user
+
+    def _serve_report(self):
+        try:
+            fd = _open_report(self.server.report)
+        except OSError:
+            self._json(404, error="not found")
+            return
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                self._json(404, error="not found")
+                return
+            remaining = info.st_size
+            self._response_headers(200, "text/html", remaining, REPORT_CSP, "microphone=(), camera=()")
+            if self.command == "HEAD":
+                return
+            while remaining:
+                chunk = os.read(fd, min(remaining, 128 * 1024))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+        finally:
+            os.close(fd)
 
     def do_POST(self):
         if self.path != "/api/captures":
@@ -287,7 +348,13 @@ class CaptureHandler(BaseHTTPRequestHandler):
 
 
 class CaptureServer(ThreadingHTTPServer):
-    def __init__(self, port, origins, output):
+    def __init__(self, port, origins, output, *, report=None, report_user=None):
+        if (report is None) != (report_user is None):
+            raise ValueError("--report and --report-user must be provided together")
+        if report_user is not None and not re.fullmatch(r"[^\s,\x00-\x1f\x7f]+", report_user):
+            raise ValueError("--report-user must be a single nonempty login")
+        self.report = Path(report).absolute() if report is not None else None
+        self.report_user = report_user.casefold() if report_user is not None else None
         self.origins = dict(map(_origin, origins))
         if not self.origins:
             raise ValueError("at least one allowed origin is required")
@@ -307,11 +374,13 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--origin", action="append", required=True, help="allowed browser origin, repeatable")
     parser.add_argument("--output", type=Path, default=Path("local-data/inbox"))
+    parser.add_argument("--report", type=Path, metavar="FILE", help="standalone listening report HTML")
+    parser.add_argument("--report-user", metavar="LOGIN", help="allowed Tailscale Serve login")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     try:
-        server = CaptureServer(args.port, args.origin, args.output)
+        server = CaptureServer(args.port, args.origin, args.output, report=args.report, report_user=args.report_user)
     except (ValueError, OSError) as error:
         parser.error(str(error))
     with server:

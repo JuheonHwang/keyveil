@@ -20,6 +20,19 @@ PCM 샘플이 전부 0인 녹음은 저장하지 않고 HTTP 422를 반환합니
 
 분석 결과에는 `offset_ms`, `offset_reliable`, `detectors`가 들어갑니다. `detectors`의 `baseline`, `flux`, `adaptive`, `neural` 항목에는 `metrics`와 오디오 재생 기준 초 단위 배열 `fp_s`, `fn_s`, `release_s`가 들어갑니다. 지표는 익명 keydown을 ±30 ms 이내에서 매칭해 계산합니다. `metrics`의 키는 `precision`, `recall`, `f1`, `median_abs_error_ms`, `tp`, `fp`, `fn`이며 정의되지 않은 값은 `null`입니다. `release_s`는 keyup 근처에서 발생한 `fp_s`의 부분집합이며 해당 검출은 FP로 집계됩니다.
 
-HTTP에서 제공하는 리소스는 recorder 페이지와 허용된 정적 자산입니다. 캡처와 분석 파일은 서버 파일시스템에서 관리합니다.
+기본 HTTP 리소스는 recorder 페이지와 허용된 정적 자산입니다. 캡처와 분석 파일은 서버 파일시스템에서 관리합니다.
 
 로컬 외부 타이밍 JSON에는 `source: "external"`이 필요합니다. `python -m keyveil.align`은 같은 오프셋을 keydown과 keyup에 적용하고 신규 필드 두 개를 결과에 보존합니다. `--first-ms`는 첫 keydown의 오디오 위치입니다. 신규 세션의 keydown 배열이 비어 있으면 외부 타이밍의 0초에 해당하는 오디오 위치를 지정합니다. 정렬된 `capture.json`은 업로드와 같은 필드 구성을 사용합니다.
+
+## 비공개 리스닝 리포트
+
+`keyveil.listen`으로 생성한 standalone HTML 한 개를 제공하려면 `--report FILE`과 `--report-user LOGIN`을 함께 지정합니다.
+
+```sh
+python -m keyveil.serve --origin https://recorder.example.com \
+  --report local-data/listening.html --report-user listener@example.com
+```
+
+리포트 모드에서는 신뢰하는 Tailscale Serve만 loopback 백엔드에 요청을 전달하도록 구성하세요. Serve는 클라이언트가 보낸 동일 이름의 헤더를 제거하고 요청자의 `Tailscale-User-Login`을 설정합니다. 로컬 프로세스나 포트 포워딩을 통해 백엔드에 직접 연결할 수 있으면 이 헤더를 직접 설정할 수 있으므로, 해당 포트를 Funnel이나 SSH 포워딩으로 공유하지 마세요. [Tailscale Serve 인증 헤더 문서](https://tailscale.com/docs/features/tailscale-serve#identity-headers)
+
+헤더가 정확히 하나이고 설정한 로그인과 대소문자를 무시하고 일치하면 recorder 페이지의 헤더에 **Listening report** 링크가 표시됩니다. 고정 경로 `GET /report`는 HTML을 스트리밍하고 `HEAD /report`는 같은 응답 헤더만 반환합니다. 권한이 없거나 설정한 파일을 열 수 없으면 HTTP 404를 반환합니다. 경로의 심볼릭 링크와 디렉터리 제공은 차단합니다. 리포트에는 캐시, 프레임 삽입, referrer 전송, 외부 리소스 및 네트워크 연결을 제한하는 응답 헤더를 적용하며, 리포트에 내장된 스크립트와 스타일은 허용합니다.

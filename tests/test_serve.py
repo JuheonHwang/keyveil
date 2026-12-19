@@ -3,12 +3,14 @@ import concurrent.futures
 import http.client
 import io
 import json
+import os
 import re
 import struct
 import sys
 import threading
 import types
 import wave
+from contextlib import closing
 
 import pytest
 
@@ -17,6 +19,9 @@ from keyveil import serve
 ORIGIN = "https://example.com:8766"
 HOST = "example.com:8766"
 HEADERS = {"Origin": ORIGIN, "Host": HOST, "Content-Type": "application/json", "X-KeyVeil": "1"}
+REPORT_LOGIN = "listener@example.com"
+LOGIN_HEADER = "Tailscale-User-Login"
+REPORT_HTML = b"<!doctype html><style>body{color:red}</style><script>document.title='Report'</script>"
 
 
 def make_wav(frames=800, rate=8_000, channels=1, width=2):
@@ -37,9 +42,13 @@ def payload(wav=None, **truth):
 
 
 @pytest.fixture
-def server(tmp_path):
-    output = tmp_path / "inbox"
-    with serve.CaptureServer(0, [ORIGIN, "https://second.example"], output) as server:
+def server(tmp_path, request):
+    options = {}
+    if getattr(request, "param", False):
+        report = tmp_path.resolve() / "fixture.html"
+        report.write_bytes(REPORT_HTML)
+        options = {"report": report, "report_user": REPORT_LOGIN}
+    with serve.CaptureServer(0, [ORIGIN, "https://second.example"], tmp_path / "inbox", **options) as server:
         worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         worker.start()
         try:
@@ -85,6 +94,107 @@ def test_recorder_assets_and_response_policy(server):
     status, headers, _ = request(server, "OPTIONS")
     assert status >= 400
     assert not any(name.lower().startswith("access-control-") for name in headers)
+
+
+def test_report_disabled_by_default(server):
+    headers = {LOGIN_HEADER: REPORT_LOGIN}
+    assert request(server, "GET", "/report", headers=headers)[0] == 404
+    assert b'href="/report"' not in request(server, "GET", "/", headers=headers)[2]
+
+
+@pytest.mark.parametrize("flags", [["--report", "fixture.html"], ["--report-user", REPORT_LOGIN]])
+def test_report_flags_required_together(flags, capsys):
+    with pytest.raises(SystemExit) as error:
+        serve.main(["--origin", ORIGIN, *flags])
+    assert error.value.code == 2
+    assert "--report and --report-user must be provided together" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("server", [True], indirect=True)
+def test_report_identity_and_response_policy(server):
+    for headers in ({}, {LOGIN_HEADER: "other@example.com"}, {LOGIN_HEADER: f"{REPORT_LOGIN}, {REPORT_LOGIN}"}):
+        assert request(server, "GET", "/report", headers=headers)[0] == 404
+        assert request(server, "HEAD", "/report", headers=headers)[0] == 404
+        assert b'href="/report"' not in request(server, "GET", "/", headers=headers)[2]
+    headers = {LOGIN_HEADER.lower(): REPORT_LOGIN.upper()}
+    root_status, root_headers, root_body = request(server, "GET", "/", headers=headers)
+    assert root_status == 200
+    assert b'href="/report"' in root_body.split(b"<header>", 1)[1].split(b"</header>", 1)[0]
+    assert REPORT_LOGIN.encode() not in root_body
+    assert b"fixture.html" not in root_body
+    assert root_headers["Content-Security-Policy"] == serve.CSP
+
+    status, report_headers, body = request(server, "GET", "/report", headers=headers)
+    assert (status, body) == (200, REPORT_HTML)
+    assert report_headers["Content-Type"] == "text/html; charset=utf-8"
+    assert report_headers["Content-Length"] == str(len(REPORT_HTML))
+    assert report_headers["Cache-Control"] == "no-store"
+    assert report_headers["Referrer-Policy"] == "no-referrer"
+    assert report_headers["X-Frame-Options"] == "DENY"
+    assert set(report_headers["Content-Security-Policy"].split("; ")) == {
+        "default-src 'none'", "script-src 'unsafe-inline'", "style-src 'unsafe-inline'",
+        "base-uri 'none'", "form-action 'none'", "frame-ancestors 'none'",
+    }
+    status, head_headers, body = request(server, "HEAD", "/report", headers=headers)
+    assert (status, body) == (200, b"")
+    assert {k: v for k, v in head_headers.items() if k != "Date"} == {
+        k: v for k, v in report_headers.items() if k != "Date"
+    }
+
+
+@pytest.mark.parametrize("server", [True], indirect=True)
+def test_report_duplicate_header_rejected(server):
+    with closing(http.client.HTTPConnection(*server.server_address, timeout=3)) as connection:
+        connection.putrequest("GET", "/report")
+        connection.putheader(LOGIN_HEADER, REPORT_LOGIN)
+        connection.putheader(LOGIN_HEADER.lower(), REPORT_LOGIN)
+        connection.endheaders()
+        assert connection.getresponse().status == 404
+
+
+@pytest.mark.parametrize("server", [True], indirect=True)
+def test_report_rejects_other_targets_and_nonregular_files(server):
+    headers = {LOGIN_HEADER: REPORT_LOGIN}
+    for path in ("/report/", "/report?x=1", "//report", "/%72eport", "/../report", "/report/../fixture.html",
+                 "/report/%2e%2e/fixture.html", "/fixture.html"):
+        assert request(server, "GET", path, headers=headers)[0] == 404
+    assert request(server, "POST", "/report", headers=headers)[0] == 404
+
+    report = server.report
+    report.unlink()
+    assert request(server, "GET", "/report", headers=headers)[0] == 404
+    report.mkdir()
+    assert request(server, "GET", "/report", headers=headers)[0] == 404
+    report.rmdir()
+    os.mkfifo(report)
+    assert request(server, "GET", "/report", headers=headers)[0] == 404
+    report.unlink()
+    other = report.with_name("other.html")
+    other.write_bytes(REPORT_HTML)
+    report.symlink_to(other)
+    assert request(server, "GET", "/report", headers=headers)[0] == 404
+    alias = report.with_name("alias")
+    alias.symlink_to(report.parent, target_is_directory=True)
+    server.report = alias / other.name
+    assert request(server, "GET", "/report", headers=headers)[0] == 404
+
+
+@pytest.mark.parametrize("server", [True], indirect=True)
+def test_report_streams_large_html(server):
+    block = b"x" * (1024 * 1024)
+    with server.report.open("wb") as report:
+        report.write(REPORT_HTML + b"<!--")
+        for _ in range(51):
+            report.write(block)
+        report.write(b"-->")
+    with closing(http.client.HTTPConnection(*server.server_address, timeout=3)) as connection:
+        connection.request("GET", "/report", headers={LOGIN_HEADER: REPORT_LOGIN})
+        with connection.getresponse() as response, server.report.open("rb") as expected:
+            assert response.status == 200
+            assert int(response.getheader("Content-Length")) == server.report.stat().st_size
+            while chunk := expected.read(len(block)):
+                assert response.read(len(chunk)) == chunk
+            assert response.read(1) == b""
 
 
 def test_complete_private_capture_and_no_readback(server, capsys):
