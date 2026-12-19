@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { encodeCapture, eventFrame } from './format.mjs';
+import { encodeCapture, eventFrame, wavSegment } from './format.mjs';
 
 test('projects a delayed event onto the audio sample clock', () => {
   assert.equal(eventFrame(96, 100, 0.5, 48000), 23808);
@@ -30,4 +30,25 @@ test('writes a clipped mono PCM16 WAV and sorted, aligned JSON', () => {
 test('returns no export when no audio survived stopping', () => {
   assert.equal(encodeCapture([], [0], 48000, 100), null);
   assert.equal(encodeCapture([{ frame: 100, samples: Float32Array.of(1) }], [], 48000, 100), null);
+});
+
+test('aligns independent releases and keydowns to the same captured sample range', () => {
+  const { truth } = encodeCapture([{ frame: 10, samples: new Float32Array(8) }],
+    [14, 9, 10], 100, 16, { releases: [16, 15, 8, 11, 13], scenario: 'D' });
+  assert.deepEqual(truth, {
+    version: 1, duration_s: 0.06, events_s: [0, 0.04], releases_s: [0.01, 0.03, 0.05], scenario: 'D',
+  });
+});
+
+test('cuts local PCM event segments and clamps to the WAV boundaries', async () => {
+  const samples = Float32Array.from({ length: 100 }, (_, i) => i / 100);
+  const { wav } = encodeCapture([{ frame: 0, samples }], [], 100, 100);
+  const original = Buffer.from(wav);
+  for (const [time, start, end] of [[0, 0, 25], [0.45, 25, 70], [1, 80, 100]]) {
+    const clip = await wavSegment(wav, time).arrayBuffer();
+    const bytes = Buffer.from(clip);
+    assert.equal(bytes.readUInt32LE(4), clip.byteLength - 8);
+    assert.equal(bytes.readUInt32LE(40), (end - start) * 2);
+    assert.deepEqual(bytes.subarray(44), original.subarray(44 + 2 * start, 44 + 2 * end));
+  }
 });

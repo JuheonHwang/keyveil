@@ -2,7 +2,7 @@ export function eventFrame(eventMs, nowMs, audioSeconds, sampleRate) {
   return Math.round((audioSeconds - Math.max(0, nowMs - eventMs) / 1000) * sampleRate);
 }
 
-export function encodeCapture(chunks, events, sampleRate, stopFrame) {
+export function encodeCapture(chunks, events, sampleRate, stopFrame, timing) {
   if (!chunks.length) return null;
   const firstFrame = chunks[0].frame;
   const last = chunks.at(-1);
@@ -31,14 +31,33 @@ export function encodeCapture(chunks, events, sampleRate, stopFrame) {
     }
   }
 
+  const aligned = values => values.filter(frame => frame >= firstFrame && frame < endFrame)
+    .sort((a, b) => a - b)
+    .map(frame => (frame - firstFrame) / sampleRate);
+
   return {
     wav: wav.buffer,
     truth: {
       version: 1,
       duration_s: frames / sampleRate,
-      events_s: events.filter(frame => frame >= firstFrame && frame < endFrame)
-        .sort((a, b) => a - b)
-        .map(frame => (frame - firstFrame) / sampleRate),
+      events_s: aligned(events),
+      ...(timing && { releases_s: aligned(timing.releases), scenario: timing.scenario }),
     },
   };
+}
+
+export function wavSegment(wav, time) {
+  const header = new DataView(wav);
+  const rate = header.getUint32(24, true);
+  const frames = header.getUint32(40, true) / 2;
+  const start = Math.max(0, Math.floor((time - 0.2) * rate));
+  const end = Math.min(frames, Math.ceil((time + 0.25) * rate));
+  if (end <= start) return null;
+
+  const pcm = wav.slice(44 + start * 2, 44 + end * 2);
+  const segmentHeader = wav.slice(0, 44);
+  const view = new DataView(segmentHeader);
+  view.setUint32(4, 36 + pcm.byteLength, true);
+  view.setUint32(40, pcm.byteLength, true);
+  return new Blob([segmentHeader, pcm], { type: 'audio/wav' });
 }

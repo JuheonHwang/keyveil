@@ -156,7 +156,7 @@ async function openRecorder(t, { serverMode = false, onCapture, silent = false }
   const click = id => evaluate(`document.getElementById(${JSON.stringify(id)}).click()`, true);
   const press = async (key, options = {}) => {
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, ...options });
-    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key });
+    if (!options.autoRepeat) await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key });
   };
   const preview = () => evaluate(`(() => {
     const pad = document.querySelector('#pad');
@@ -179,7 +179,7 @@ test('Chrome exports aligned fake-mic data and releases tracks on exit', { timeo
   assert.equal(await evaluate('document.querySelector("#server-notice").hidden'), true);
   await assertCleared();
   await press('a');
-  assert.equal(await text('counter'), '0회');
+  assert.equal(await text('counter'), '누름 0 · 뗌 0');
   assert.equal(await evaluate('micCalls'), 0);
   await click('start');
   await until(async () => (await text('status')) === '녹음 중', 'fake microphone');
@@ -188,7 +188,7 @@ test('Chrome exports aligned fake-mic data and releases tracks on exit', { timeo
   await press('a');
   await press('a', { autoRepeat: true });
   await press('b');
-  assert.equal(await text('counter'), '2회');
+  assert.equal(await text('counter'), '누름 2 · 뗌 2');
   await insert(previewText);
   assert.deepEqual(await preview(), { value: previewText, readOnly: false });
   await delay(180);
@@ -211,8 +211,12 @@ test('Chrome exports aligned fake-mic data and releases tracks on exit', { timeo
   const sampleRate = wav.readUInt32LE(24);
   assert.equal(wav.readUInt32LE(40), wav.length - 44);
   assert.ok(wav.subarray(44).some(byte => byte !== 0));
-  assert.deepEqual(Object.keys(truth).sort(), ['duration_s', 'events_s', 'version']);
+  assert.deepEqual(Object.keys(truth).sort(), ['duration_s', 'events_s', 'releases_s', 'scenario', 'version']);
   assert.equal(truth.version, 1);
+  assert.equal(truth.scenario, 'B');
+  assert.equal(truth.releases_s.length, 2);
+  assert.ok(truth.releases_s.every((time, i, releases) =>
+    time > 0 && time < truth.duration_s && (i === 0 || time >= releases[i - 1])));
   assert.equal(truth.duration_s, (wav.length - 44) / 2 / sampleRate);
   assert.ok(truth.events_s.length >= 2 && truth.events_s.length <= 3);
   assert.ok(truth.events_s[0] > 0);
@@ -291,7 +295,7 @@ test('Chrome saves only finished microphone captures and retries with the same d
   await press('Enter', { windowsVirtualKeyCode: 13, code: 'Enter', text: '\r' });
   await insert(previewText);
   assert.deepEqual(await preview(), { value: `한\n${previewText}`, readOnly: false });
-  await delay(120);
+  await delay(500);
   assert.equal(requests.length, 0);
 
   await click('stop');
@@ -309,7 +313,7 @@ test('Chrome saves only finished microphone captures and retries with the same d
   const json = await download(profile, 'capture.json');
   assert.ok(!json.includes(previewText));
   const truth = JSON.parse(json);
-  assert.deepEqual(Object.keys(truth).sort(), ['duration_s', 'events_s', 'version']);
+  assert.deepEqual(Object.keys(truth).sort(), ['duration_s', 'events_s', 'releases_s', 'scenario', 'version']);
   assert.deepEqual(JSON.parse(first.body), { wav_base64: wav.toString('base64'), truth });
   assert.ok(truth.events_s.length > 0);
 
@@ -320,10 +324,65 @@ test('Chrome saves only finished microphone captures and retries with the same d
   await click('retry');
   const second = await until(() => requests[1], 'retry POST');
   assert.equal(second.body, first.body);
-  second.response.writeHead(201, { 'Content-Type': 'application/json' }).end('{"id":"mock-capture"}');
+  const entry = {
+    metrics: { precision: 0.5, recall: 0.5, f1: 0.5, median_abs_error_ms: 12, tp: 1, fp: 2, fn: 1 },
+    fp_s: [0.24, 0.32], fn_s: [0.18], release_s: [0.32],
+  };
+  const empty = {
+    metrics: { precision: null, recall: 0, f1: null, median_abs_error_ms: null, tp: 0, fp: 0, fn: 1 },
+    fp_s: [], fn_s: [0.18], release_s: [],
+  };
+  second.response.writeHead(201, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+    id: 'mock-capture',
+    analysis: { offset_ms: 8, offset_reliable: true, detectors: {
+      baseline: entry, flux: empty, adaptive: entry, neural: entry,
+    } },
+  }));
   await until(async () => /저장 완료 · ID mock-capture/.test(await text('save-status')), 'success status');
   assert.equal(await evaluate('document.querySelector("#retry").hidden && !document.querySelector("#discard").disabled'), true);
   assert.equal(await evaluate('window.dispatchEvent(new Event("beforeunload", { cancelable: true }))'), true);
+  assert.equal(await evaluate('document.querySelector("#benchmark").hidden'), false);
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 360, height: 740, deviceScaleFactor: 1, mobile: true });
+  assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+  assert.match(await text('benchmark-offset'), /이번 녹음에서 추정한 보정값 8.0 ms/);
+  assert.match(await text('metrics'), /정밀도0.50/);
+  assert.match(await text('event-kind'), /키를 뗀 소리 가능성 · 1/);
+  assert.match(await text('event-time'), /1 \/ 2 · 0.240초/);
+  assert.equal(await evaluate('document.querySelector("#previous-event").disabled'), true);
+  await click('next-event');
+  assert.match(await text('event-time'), /2 \/ 2 · 0.320초/);
+  await click('previous-event');
+  await evaluate(`window.selectResult = (id, value) => {
+    const select = document.getElementById(id);
+    select.value = value;
+    select.dispatchEvent(new Event('change'));
+  }; void 0;`);
+  await evaluate('selectResult("event-kind", "fn_s")');
+  assert.match(await text('event-time'), /1 \/ 1 · 0.180초/);
+  await evaluate('selectResult("event-kind", "release_s")');
+  await click('play-event');
+  const clipUrl = await evaluate('document.querySelector("#segment").src');
+  assert.match(clipUrl, /^blob:/);
+  await until(() => evaluate(`(() => {
+    const audio = document.querySelector('#segment');
+    return audio.currentTime > 0 && audio.duration > .44 && audio.duration < .46;
+  })()`), 'local event segment');
+  await until(() => evaluate('!document.querySelector("#segment").hasAttribute("src")'), 'clip ended and cleared');
+  await evaluate('selectResult("detector", "flux")');
+  assert.match(await text('metrics'), /정밀도—/);
+  assert.match(await text('event-time'), /이 유형의 이벤트가 없습니다/);
+  assert.equal(await evaluate('document.querySelector("#play-event").disabled'), true);
+  await evaluate('selectResult("detector", "neural")');
+  await click('play-event');
+  await evaluate('selectResult("event-kind", "fp_s")');
+  assert.equal(await evaluate('!document.querySelector("#segment").hasAttribute("src")'), true);
+  await click('play-event');
+  await click('discard');
+  assert.equal(await evaluate(`document.querySelector('#benchmark').hidden &&
+    document.querySelector('#segment').paused && !document.querySelector('#segment').hasAttribute('src') &&
+    !document.querySelector('#playback').hasAttribute('src')`), true);
+  assert.equal(await evaluate(`performance.getEntriesByType('resource')
+    .filter(entry => entry.initiatorType === 'fetch').length`), 2);
   assert.equal(requests.length, 2);
 });
 
@@ -351,6 +410,7 @@ test('Chrome blocks silent WAV upload and records again from a different input',
   assert.equal(await text('track-label'), 'Actual fake input');
   await until(() => evaluate('!document.querySelector("#no-signal").hidden'), 'one second without signal');
   assert.equal(await text('level'), '−∞ dBFS');
+  await delay(150);
   await insert(previewText);
   await click('stop');
   await assertCleared();
@@ -393,9 +453,10 @@ test('Chrome blocks silent WAV upload and records again from a different input',
   assert.deepEqual(await evaluate('tracks.map(track => track.readyState)'), ['ended', 'ended', 'ended']);
   assert.notEqual(await evaluate('document.querySelector("#playback").src'), previousUrl);
   assert.equal(requests.length, 1);
+  assert.equal(await evaluate('document.querySelector("#benchmark").hidden'), true);
   const { wav_base64, truth, ...extra } = JSON.parse(requests[0].body);
   assert.deepEqual(extra, {});
-  assert.deepEqual(Object.keys(truth).sort(), ['duration_s', 'events_s', 'version']);
+  assert.deepEqual(Object.keys(truth).sort(), ['duration_s', 'events_s', 'releases_s', 'scenario', 'version']);
   assert.ok(Buffer.from(wav_base64, 'base64').subarray(44).some(byte => byte !== 0));
 });
 
@@ -452,17 +513,21 @@ test('Chrome explains microphone failures and exports timing without audio APIs'
     }
     void 0;
   `);
+  assert.deepEqual(await evaluate('Array.from(document.querySelector("#scenario").options, x => x.value)'),
+    ['A', 'B', 'C', 'D', 'E', 'F']);
+  await evaluate('document.querySelector("#scenario").value = "D"');
   await click('timing');
+  assert.equal(await evaluate('document.querySelector("#scenario").disabled'), true);
   assert.equal(await text('status'), '시점 기록 중');
   assert.equal(await evaluate('document.activeElement.id'), 'pad');
   await evaluate('document.body.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true }))');
-  assert.equal(await text('counter'), '0회');
+  assert.equal(await text('counter'), '누름 0 · 뗌 0');
   await delay(40);
   await press('a');
   await press('a', { autoRepeat: true });
   await delay(40);
   await press('b');
-  assert.equal(await text('counter'), '2회');
+  assert.equal(await text('counter'), '누름 2 · 뗌 2');
   await insert(previewText);
   assert.deepEqual(await preview(), { value: previewText, readOnly: false });
   await evaluate('document.querySelector("#stop").focus()');
@@ -473,13 +538,17 @@ test('Chrome explains microphone failures and exports timing without audio APIs'
   const raw = await download(profile, 'timing.json');
   assert.ok(!raw.includes(previewText));
   const timing = JSON.parse(raw);
-  assert.deepEqual(Object.keys(timing).sort(), ['duration_s', 'events_s', 'source', 'version']);
+  assert.deepEqual(Object.keys(timing).sort(), ['duration_s', 'events_s', 'releases_s', 'scenario', 'source', 'version']);
   assert.equal(timing.version, 1);
   assert.equal(timing.source, 'external');
+  assert.equal(timing.scenario, 'D');
+  assert.equal(timing.releases_s.length, 2);
+  assert.ok(timing.releases_s[0] <= timing.releases_s[1] && timing.releases_s[1] <= timing.duration_s);
   assert.equal(timing.events_s.length, 2);
   assert.ok(0 < timing.events_s[0] && timing.events_s[0] < timing.events_s[1] &&
     timing.events_s[1] <= timing.duration_s && timing.duration_s <= 30);
   assert.equal(await evaluate('audioCalls'), 0);
+  assert.equal(await evaluate('document.querySelector("#scenario").disabled'), false);
   await click('discard');
   assert.equal(await evaluate('document.querySelector("#downloads").hidden && !document.querySelector("#json").hasAttribute("href")'), true);
   await click('timing');
@@ -505,4 +574,46 @@ test('Chrome explains microphone failures and exports timing without audio APIs'
   await assertCleared();
   assert.equal(await evaluate('document.querySelector("#downloads").hidden && !document.querySelector("#json").hasAttribute("href")'), true);
   assert.equal(await evaluate('audioCalls'), 0);
+});
+
+test('Chrome shows unreliable zero offset and preserves a save when analysis fails', { timeout: 45000 }, async t => {
+  const noEvents = {
+    metrics: { precision: null, recall: null, f1: null, median_abs_error_ms: null, tp: 0, fp: 0, fn: 0 },
+    fp_s: [], fn_s: [], release_s: [],
+  };
+  const responses = [
+    { id: 'unreliable', analysis: {
+      offset_ms: 0, offset_reliable: false,
+      detectors: { baseline: noEvents, flux: noEvents, adaptive: noEvents, neural: noEvents },
+    } },
+    { id: 'saved', analysis: null },
+  ];
+  const { click, evaluate, press, text } = await openRecorder(t, {
+    serverMode: true,
+    onCapture: ({ response, body }) => {
+      const { truth } = JSON.parse(body);
+      assert.equal(truth.scenario, 'E');
+      assert.deepEqual(truth.events_s, []);
+      assert.deepEqual(truth.releases_s, []);
+      response.writeHead(201, { 'Content-Type': 'application/json' }).end(JSON.stringify(responses.shift()));
+    },
+  });
+  await press('a');
+  await evaluate('document.querySelector("#scenario").value = "E"');
+  for (const id of ['unreliable', 'saved']) {
+    await click('start');
+    await until(async () => (await text('status')) === '녹음 중', `speech-only capture ${id}`).catch(async error => {
+      throw new Error(`${error.message} (status: ${await text('status')})`);
+    });
+    await until(async () => /^-\d+\.\d dBFS$/.test(await text('level')), 'synthetic microphone signal');
+    await click('stop');
+    await until(async () => /저장 완료/.test(await text('save-status')), 'saved capture');
+    if (id === 'unreliable') {
+      assert.match(await text('benchmark-offset'), /보정값 0 ms 적용.*신뢰할 만한 값을 추정하지 못했습니다/);
+      assert.equal(await evaluate('document.querySelector("#play-event").disabled'), true);
+      await click('discard');
+    }
+  }
+  assert.match(await text('save-status'), /저장 완료 · ID saved · 벤치마크를 완료하지 못했습니다/);
+  assert.equal(await evaluate('document.querySelector("#benchmark").hidden && document.querySelector("#retry").hidden'), true);
 });
