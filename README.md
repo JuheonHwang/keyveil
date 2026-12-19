@@ -12,6 +12,14 @@ Use Python 3.10 or later in a virtual environment. From a checkout of this repos
 python -m pip install .
 ```
 
+## Record and review a session (Phase 0.2)
+
+The [private recorder](docs/serve.md) collects microphone audio plus separate press and release timestamps. Select slow, normal or fast typing (A–C), typing while speaking (D), speech alone (E), or other noise (F). Use non-sensitive material. Timing and audio can reveal private information even without key names.
+
+After a microphone recording, inspect the four detectors and play short excerpts around false positives, missed presses and possible release sounds. Release candidates remain false positives in the press score. The browser uses the current recording for playback. Stored sessions are not served over HTTP.
+
+To repeat the timing analysis locally, run `python -m keyveil.session capture.wav capture.json`. A delay estimated from the evaluated recording is exploratory. Use the fixed-offset benchmark below for independent comparisons.
+
 ## Compare onset detectors (Phase 0.1)
 
 Run the same audio through the existing DSP, spectral flux, an adaptive energy threshold and a small neural network trained on synthetic clicks. The comparison does not change the default recording processor.
