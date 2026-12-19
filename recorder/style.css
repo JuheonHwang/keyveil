@@ -22,16 +22,19 @@ h1 { margin: 0; font-size: clamp(2.25rem, 8vw, 4rem); line-height: 1.15; letter-
 .readout p { margin: 0 0 .8rem; font-weight: 650; }
 #counter { color: #7be9ce; white-space: nowrap; font-variant-numeric: tabular-nums; }
 #pad {
-  display: grid;
-  align-content: center;
-  gap: .2rem;
-  padding: 1.25rem;
+  display: block;
+  width: 100%;
+  margin-top: .35rem;
+  padding: .85rem 1rem;
   min-height: 9rem;
+  resize: vertical;
+  font: inherit;
+  color: inherit;
   border: 1px dashed #637991;
   border-radius: .85rem;
   background: #101923;
 }
-#pad span { color: #b2c3d5; }
+#hint { margin: .5rem 0 0; }
 #pad:focus { border-color: #7be9ce; background: #152e33; }
 :focus-visible, #pad:focus { outline: 2px solid #7be9ce; outline-offset: 3px; }
 .actions { display: flex; flex-wrap: wrap; gap: .6rem; margin-top: 1rem; }

@@ -24,10 +24,10 @@
         <p id="status" role="status">녹음 대기</p>
         <p id="counter" aria-label="기록된 입력 횟수">0회</p>
       </div>
-      <div id="pad" tabindex="-1" role="group" aria-label="타이밍 입력 패드" aria-describedby="hint">
-        <strong>타이밍 입력 패드</strong>
-        <span id="hint">기록을 시작한 뒤 여기서 키를 눌러 주세요.</span>
-      </div>
+      <label for="pad">타이핑 미리보기</label>
+      <textarea id="pad" tabindex="-1" aria-describedby="hint" readonly spellcheck="false"
+        autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+      <p id="hint" class="note">기록을 시작한 뒤 입력하세요. 화면의 글자는 기록이 끝나면 지워지며, 파일이나 서버 전송에 포함되지 않습니다.</p>
       <div class="actions">
         <button id="start" type="button">마이크 녹음 시작</button>
         <button id="timing" type="button" aria-describedby="external-hint">시점만 기록</button>

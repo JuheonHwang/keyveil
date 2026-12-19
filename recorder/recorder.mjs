@@ -66,7 +66,13 @@ async function saveCapture() {
   }
 }
 
+function clearPreview() {
+  elements.pad.readOnly = true;
+  elements.pad.value = '';
+}
+
 function release(active) {
+  clearPreview();
   session = undefined;
   clearTimeout(active.timeout);
   clearTimeout(active.flushTimeout);
@@ -122,6 +128,7 @@ function stop(message) {
   const active = session;
   if (!active || active.stopping) return;
   active.stopping = true;
+  clearPreview();
   if (active.startedAt !== undefined) {
     finish(active, message);
     return;
@@ -175,6 +182,7 @@ elements.timing.addEventListener('click', () => {
   if (session || urls.length) return;
   elements.pad.focus();
   session = { startedAt: performance.now(), events: [] };
+  elements.pad.readOnly = false;
   session.timeout = setTimeout(() => stop(timingLimitMessage), limitSeconds * 1000);
   display('시점 기록 중');
 });
@@ -246,6 +254,7 @@ elements.start.addEventListener('click', async () => {
     node.connect(context.destination);
     clearTimeout(active.timeout);
     active.timeout = setTimeout(() => stop('시간 제한으로 녹음 종료'), limitSeconds * 1000);
+    elements.pad.readOnly = false;
     display('녹음 중');
   } catch {
     if (active && session !== active) return;
@@ -253,8 +262,6 @@ elements.start.addEventListener('click', async () => {
     display(failureMessage);
   }
 });
-
-elements.pad.addEventListener('beforeinput', event => event.preventDefault());
 
 elements.pad.addEventListener('keydown', event => {
   if (event.repeat || !session || session.stopping ||
