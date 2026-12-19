@@ -12,6 +12,19 @@ Use Python 3.10 or later in a virtual environment. From a checkout of this repos
 python -m pip install .
 ```
 
+## Compare onset detectors (Phase 0.1)
+
+Run the same audio through the existing DSP, spectral flux, an adaptive energy threshold and a small neural network trained on synthetic clicks. The comparison does not change the default recording processor.
+
+```sh
+python -m keyveil.detectors local-data/demo
+python -m keyveil.benchmark local-data/demo/capture.wav --truth local-data/demo/capture.json --out local-data/report
+```
+
+Open `local-data/report/index.html` locally. Choose new directories for each run. Omit `--truth` for unlabelled WAV recordings. Counts alone cannot establish accuracy. The HTML contains audio and should stay private.
+
+To collect a labelled session, run `python -m http.server 8765 --bind 127.0.0.1 --directory recorder` and open [the recorder](http://127.0.0.1:8765/). Use non-sensitive input. Browser keydown times approximate acoustic onsets and may include device latency. Keep the exported WAV and JSON together under `local-data/` and substitute their paths above.
+
 ## Process a recording
 
 ```sh

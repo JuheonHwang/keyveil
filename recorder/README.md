@@ -1,9 +1,9 @@
 # KeyVeil 0.1 타이밍 녹음기
 
-저장소 루트에서 정적 서버를 실행하고 브라우저에서 [녹음기](http://localhost:8000/recorder/)를 엽니다.
+저장소 루트에서 녹음기 폴더만 제공하는 정적 서버를 실행하고 브라우저에서 [녹음기](http://127.0.0.1:8765/)를 엽니다.
 
 ```sh
-python3 -m http.server 8000 --bind localhost
+python3 -m http.server 8765 --bind 127.0.0.1 --directory recorder
 ```
 
 1. **녹음 시작**을 눌러 마이크 권한을 허용합니다. 권한 대화상자로 인해 창 포커스가 바뀌어서 시작이 취소되면 다시 시작합니다.
