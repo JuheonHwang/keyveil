@@ -22,6 +22,10 @@ function processor(maxFrames) {
       scope.currentFrame = frame;
       return worklet.process([[Float32Array.from(samples)]]);
     },
+    recordChannels(frame, channels) {
+      scope.currentFrame = frame;
+      return worklet.process([channels.map(channel => Float32Array.from(channel))]);
+    },
     stop: () => worklet.port.onmessage(),
   };
 }
@@ -50,4 +54,35 @@ test('worklet preserves absolute frames across gaps and manual stop', () => {
   assert.deepEqual(Array.from(second.samples), [3, 4]);
   assert.equal(end.done, true);
   assert.equal(end.limitReached, false);
+});
+
+
+test('selects an active channel without cancelling opposite phases', () => {
+  const capture = processor(100);
+  capture.recordChannels(0, [[0.5, -0.5], [-0.5, 0.5]]);
+  capture.recordChannels(2, [[0, 0], [0.75, -0.75]]);
+  capture.stop();
+  assert.deepEqual(Array.from(capture.messages[0].samples), [0.5, -0.5, 0.75, -0.75]);
+});
+
+test('keeps a similar channel stable and switches when another is stronger', () => {
+  const capture = processor(100);
+  capture.recordChannels(0, [[0, 0], [1, 1]]);
+  capture.recordChannels(2, [[1, 1], [-0.98, -0.98]]);
+  capture.recordChannels(4, [[1, 1], [-0.5, -0.5]]);
+  capture.stop();
+  const samples = Array.from(capture.messages[0].samples);
+  assert.deepEqual(samples.slice(0, 2), [1, 1]);
+  assert.ok(samples[2] < -0.97 && samples[3] < -0.97);
+  assert.deepEqual(samples.slice(4), [1, 1]);
+});
+
+test('handles absent channels and returns to mono after multichannel input', () => {
+  const capture = processor(100);
+  assert.equal(capture.recordChannels(0, []), true);
+  capture.recordChannels(10, [[0], [1]]);
+  capture.recordChannels(11, [[0.5]]);
+  capture.stop();
+  assert.equal(capture.messages[0].frame, 10);
+  assert.deepEqual(Array.from(capture.messages[0].samples), [1, 0.5]);
 });

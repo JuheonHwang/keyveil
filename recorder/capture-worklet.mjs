@@ -6,6 +6,7 @@ class CaptureProcessor extends AudioWorkletProcessor {
     this.used = 0;
     this.buffer = new Float32Array(2048);
     this.done = false;
+    this.selectedChannel = 0;
     this.port.onmessage = () => this.finish();
   }
 
@@ -25,8 +26,26 @@ class CaptureProcessor extends AudioWorkletProcessor {
 
   process(inputs) {
     if (this.done) return false;
-    const [channel] = inputs[0];
-    if (!channel) return true;
+    const channels = inputs[0];
+    if (!channels || !channels.length) return true;
+    let strongest = 0;
+    let strongestEnergy = -1;
+    let selectedEnergy = -1;
+    for (let c = 0; c < channels.length; c++) {
+      const samples = channels[c];
+      let energy = 0;
+      for (let i = 0; i < samples.length; i++) energy += samples[i] * samples[i];
+      if (c === this.selectedChannel) selectedEnergy = energy;
+      if (energy > strongestEnergy) {
+        strongestEnergy = energy;
+        strongest = c;
+      }
+    }
+    if (selectedEnergy < strongestEnergy * 0.9 || selectedEnergy < 0) {
+      this.selectedChannel = strongest;
+    }
+    const channel = channels[this.selectedChannel];
+    if (!channel || !channel.length) return true;
     if (this.firstFrame === null) this.firstFrame = currentFrame;
     if (this.used && currentFrame !== this.bufferFrame + this.used) this.flush();
     const available = Math.min(channel.length, this.firstFrame + this.maxFrames - currentFrame);
